@@ -403,14 +403,16 @@ __device__ __forceinline__ void ldsm4(uint32_t (&r)[4], const void* p) {
                  : "memory");
 }
 
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
-// Turing (STRATA_PF_FUSED_SM75): plain copies instead of cp.async (the same bytes; the barriers around them stay), and
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+// Turing/Volta (STRATA_PF_FUSED_SM75, and Volta sm_70's NVFP4 opt-in): plain copies instead of cp.async (the same bytes; the barriers around them stay), and
 // the s8 MMAs as m8n8k16 - m16n8k32 is four (rows g / g + 8 by k 0-15 / 16-31), m16n8k16 two (rows g / g + 8), each
 // pair starting from MAGIC.  The int32 sums are exact in any order: the same d as the sm_80 instructions.
+// (sm_70 has no m16n8k16/m16n8k32 s8 mma; m8n8k16 is the Volta-native form.)
 __device__ __forceinline__ void cp16(void* dst, const void* src) { *(uint4*) dst = __ldg((const uint4*) src); }
 __device__ __forceinline__ void cp_commit() {}
 __device__ __forceinline__ void pf_l2(const void* p) { asm volatile("prefetch.global.L2 [%0];\n" ::"l"(p)); }
 template <int N> __device__ __forceinline__ void cp_wait() {}
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
 __device__ __forceinline__ void mma8_s8(int& c0, int& c1, uint32_t a, uint32_t b) {
     asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
         : "+r"(c0), "+r"(c1) : "r"(a), "r"(b));
@@ -429,19 +431,88 @@ __device__ __forceinline__ void mma16(int (&d)[4], uint32_t a0, uint32_t a1, uin
     mma8_s8_c(d[0], d[1], a0, b0, MAGIC);
     mma8_s8_c(d[2], d[3], a1, b0, MAGIC);
 }
+#else
+// Volta (sm_70): no s8 tensor-core mma (m8n8k16 is sm_75+) and no ldmatrix. __dp4a (sm_61+,
+// hardware on Volta) reproduces the m8n8k16 fragment semantics lane-for-lane below: lane
+// (g, tig) keeps d[0]=(row g, col 2tig), d[1]=(row g, col 2tig+1), d[2]=(row g+8, col 2tig),
+// d[3]=(row g+8, col 2tig+1), each starting from MAGIC exactly as mma8_s8_c does, so the
+// epilogues (dotf) are untouched and the int32 sums are bit-exact. The other lanes' A/B
+// words arrive by warp shuffle (A words of rows g/g+8 live in lanes 4g+t; B words of cols
+// 2tig/2tig+1 in lanes 8tig+t / 8tig+4+t). All call sites are warp-uniform (on0/on1), so
+// the full mask is always satisfied.
+__device__ __forceinline__ void mma16(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t b) {
+    const int lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+    uint32_t ag[4], ag8[4], bc0[4], bc1[4];
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        ag[t]  = __shfl_sync(0xffffffffu, a0, 4 * g + t);
+        ag8[t] = __shfl_sync(0xffffffffu, a1, 4 * g + t);
+        bc0[t] = __shfl_sync(0xffffffffu, b, 8 * tig + t);
+        bc1[t] = __shfl_sync(0xffffffffu, b, 8 * tig + 4 + t);
+    }
+    int s00 = MAGIC, s01 = MAGIC, s10 = MAGIC, s11 = MAGIC;
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        s00 = __dp4a((int) ag[t],  (int) bc0[t], s00);
+        s01 = __dp4a((int) ag[t],  (int) bc1[t], s01);
+        s10 = __dp4a((int) ag8[t], (int) bc0[t], s10);
+        s11 = __dp4a((int) ag8[t], (int) bc1[t], s11);
+    }
+    d[0] = s00; d[1] = s01; d[2] = s10; d[3] = s11;
+}
+__device__ __forceinline__ void mma32(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    int e[4];
+    mma16(e, a[0], a[1], b0);
+    const int lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+    uint32_t ag[4], ag8[4], bc0[4], bc1[4];
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        ag[t]  = __shfl_sync(0xffffffffu, a[2], 4 * g + t);
+        ag8[t] = __shfl_sync(0xffffffffu, a[3], 4 * g + t);
+        bc0[t] = __shfl_sync(0xffffffffu, b1, 8 * tig + t);
+        bc1[t] = __shfl_sync(0xffffffffu, b1, 8 * tig + 4 + t);
+    }
+    int s00 = e[0], s01 = e[1], s10 = e[2], s11 = e[3];
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        s00 = __dp4a((int) ag[t],  (int) bc0[t], s00);
+        s01 = __dp4a((int) ag[t],  (int) bc1[t], s01);
+        s10 = __dp4a((int) ag8[t], (int) bc0[t], s10);
+        s11 = __dp4a((int) ag8[t], (int) bc1[t], s11);
+    }
+    d[0] = s00; d[1] = s01; d[2] = s10; d[3] = s11;
+}
+#endif
 __device__ __forceinline__ float dotf(int d) { return __int_as_float(d) - MAGICF; }
 // F16 (STRATA_PF_FUSED_F16) is sm_80+ only (dev_info stops before the NT = 256 setup on Turing): stubs so that its
 // native_kernel instantiations compile here
 __device__ __forceinline__ void mma16h(float (&)[4], const uint32_t (&)[4], uint32_t, uint32_t) { __trap(); }
 __device__ __forceinline__ void i8x4_h2(uint32_t, __half2, uint32_t&, uint32_t&) { __trap(); }
 __device__ __forceinline__ void ldsm4(uint32_t (&r)[4], const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"((unsigned) __cvta_generic_to_shared(p))
                  : "memory");
+#else
+    // Volta (sm_70) has no ldmatrix: emulate the x4 fragment load - lane (g, t) takes word t of
+    // row g from each of the four matrices, whose row addresses lanes 8j + g pass in (see the
+    // sm_80+ ldsm4's comment). __shfl_sync gathers them; a plain shared load reads each word.
+    const int lane = threadIdx.x & 31;
+    const unsigned a = (unsigned) __cvta_generic_to_shared(p);
+    const unsigned s0 = __shfl_sync(0xffffffffu, a, lane >> 2);
+    const unsigned s1 = __shfl_sync(0xffffffffu, a, 8 + (lane >> 2));
+    const unsigned s2 = __shfl_sync(0xffffffffu, a, 16 + (lane >> 2));
+    const unsigned s3 = __shfl_sync(0xffffffffu, a, 24 + (lane >> 2));
+    const unsigned t4 = (unsigned) (lane & 3) * 4u;
+    r[0] = *(const uint32_t*) __cvta_shared_to_generic((size_t) s0 + t4);
+    r[1] = *(const uint32_t*) __cvta_shared_to_generic((size_t) s1 + t4);
+    r[2] = *(const uint32_t*) __cvta_shared_to_generic((size_t) s2 + t4);
+    r[3] = *(const uint32_t*) __cvta_shared_to_generic((size_t) s3 + t4);
+#endif
 }
 #endif
-#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750) || defined(__HIPCC__)
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700) || defined(__HIPCC__)
 #if defined(__HIPCC__)
 __device__ __forceinline__ float dotf(int d) { return __int_as_float(d) - MAGICF; }
 #endif
@@ -881,7 +952,7 @@ template <int T> __device__ __forceinline__ const void* grid_src() {
 // per 32 values.  The k order inside a 16-value group is permuted the same way for both operands (stored half2 word t
 // holds values 4t, 4t + 1 and word 4 + t values 4t + 2, 4t + 3), so the activations' int8 ldmatrix fragments become
 // the F16 B fragments in registers; the accumulator layout, and so the epilogues, are the int8 kernel's.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
 // (CUDA, STRATA_PF_FUSED_KQ=1, A1b) a register-lean load of the K-quant gate/up sub-blocks.  The row's two decode threads (uj 0
 // and 1, adjacent lanes) read the same 32 qs bytes (Q5_K also the same 32 qh bytes) and each keeps one nibble (one bit) of every
 // byte: here each loads only its half (16 bytes: bytes 16 uj ..) and the two halves are swapped by a shuffle when the stage is
@@ -956,7 +1027,7 @@ template <int WT, bool GU, int WW, int NT = THREADS, bool F16 = false>
 __global__ void __launch_bounds__(NT, NT == THREADS ? 1 : 2)
 native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
               const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     constexpr int TR = tile_rows(WW, NT), WR = weight_rows(WW);
     static_assert(2 * WR <= NT, "every decode unit is a thread of the block");
     constexpr int WLDX = F16 ? WLDH : WLD;
@@ -2823,9 +2894,11 @@ int tq_env() {
     return v;
 }
 [[maybe_unused]] bool kq_on();   // STRATA_PF_FUSED_KQ (below): the HIP builds' reading of the switch (the CUDA builds decide in dev_info with fused_tile::kq_takes)
-template <int T, bool GU, int WW, int NT = THREADS, bool F16 = false> bool setup_ww(int& occ) {
+template <int T, bool GU, int WW, int NT = THREADS, bool F16 = false> bool setup_ww(int& occ, bool allow_ptx70 = false) {
     cudaFuncAttributes fa{};
-    if (cudaFuncGetAttributes(&fa, native_kernel<T, GU, WW, NT, F16>) != cudaSuccess || fa.ptxVersion < 75) return false;
+    // ptxVersion < 75 normally means "this binary has no kernel for this card" (Turing's gate);
+    // a sm_70-native build reports 70 for its own cubins, so Volta's NVFP4 opt-in passes allow_ptx70.
+    if (cudaFuncGetAttributes(&fa, native_kernel<T, GU, WW, NT, F16>) != cudaSuccess || (fa.ptxVersion < 75 && !allow_ptx70)) return false;
     const size_t sm = smem_bytes(T, WW, host_astages(), NT, F16, GU);
     {   // the block's shared memory on the card as the code sees it (STRATA_EMULATE_CC=75 on a bigger card: 64 KB, so the Turing set-up does not accept what a real Turing card refuses)
         int dev = 0, optin = 0;
@@ -2993,6 +3066,19 @@ const DevInfo& dev_info() {
     if (major < 8) {   // Turing: the canonical Q2_0 pack's kernels (the codebook formats' do not fit 64 KB at 4 warps a row)
         d.t75 = true;
         d.ok = setup_one<T_Q2_0, true>(occ) && setup_one<T_Q2_0, false>(occ);
+        // Volta NVFP4 (STRATA_PF_FUSED_NVFP4=1): set up independently of the Q2_0 attempt above -
+        // on sm_70 the Q2_0 WW tile may not fit, and that must not veto the NVFP4 kernels (which
+        // are WW=2-only here). The earlier guard tied them to d.ok, so Volta fell back to FP16.
+        if (nvfp4_volta && major == 7 && minor == 0) {
+            int dbg_og = 1 << 20;
+            const bool gu_ok = setup_ww<T_NVFP4, true, 2>(dbg_og, true);
+            if (std::getenv("STRATA_PF_DEBUG")) std::fprintf(stderr, "strata pf-debug: volta nvfp4 gu setup=%d occ=%d\n", (int) gu_ok, dbg_og);
+            if (int og = 1 << 20, od = 1 << 20; setup_ww<T_NVFP4, true, 2>(og, true) && setup_ww<T_NVFP4, false, 2>(od, true)) {
+                d.nvfp4 = true;
+                d.occ_nvfp4_gu = og;
+                d.occ_nvfp4_d = od;
+            }
+        }
         // the i-quant pairs (kT75Formats) on the same kernels, in a build that takes the Turing set (STRATA_PF_FUSED_SM75); STRATA_PF_FUSED_SM75_IQ=0 leaves them off (a diagnostic: the int8 dp4a kernels again)
         static const bool iq_off = [] { const char* v = std::getenv("STRATA_PF_FUSED_SM75_IQ"); return v != nullptr && v[0] == '0'; }();
         if (d.ok && !iq_off) {
@@ -3606,7 +3692,9 @@ bool native_supported(int gu_type, int d_type) {
             }
         }
         const DevInfo& d = dev_info();
-        const bool dev_covers = fp4_avail || (d.ok && d.nvfp4);
+        // Volta (sm_70): the Q2_0 setup may have failed (d.ok false) while the NVFP4 WW=2 setup
+        // succeeded - d.nvfp4 alone covers it there (the Turing block sets d.t75).
+        const bool dev_covers = fp4_avail || (d.ok && d.nvfp4) || d.nvfp4;
         return gu_type == T_NVFP4 && d_type == T_NVFP4 && env_set == 1 && mode_ok && dev_covers && (!d.t75 || d.nvfp4) && d.occ_nt <= 0 && !d.ws;
     }
     if (d_type == T_Q8_0 && gu_type != T_Q4_K && gu_type != T_Q5_K) {
@@ -3709,7 +3797,9 @@ bool native_supported(int gu_type, int d_type) {
     // keeps its own rule (STRATA_PF_FUSED_Q8D=1 or the K-quant route's)
     if (d.w12 && d_type == T_Q8_0 && !kq_on() && !q8d_hip_requested()) return false;
 #endif
-    if (!d.ok || !d_covered_on(d_type, d)) return false;
+    // Volta NVFP4: d.ok is false (the Q2_0 setup does not fit), but the NVFP4 pair is set up.
+    if (!d.ok && !(d.t75 && d.nvfp4 && gu_type == T_NVFP4 && d_type == T_NVFP4)) return false;
+    if (!d_covered_on(d_type, d)) return false;
 #if !defined(__HIPCC__)
     if (d.t75 && !t75_pair_ok(d, gu_type, d_type)) return false;
 #endif
@@ -3832,7 +3922,10 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 #else
     constexpr bool kqd_pair = false;
 #endif
-    if (!d.ok || !gu_covered(g.gu_type) || (!d_covered_on(g.d_type, d) && !kqd_pair) || t75_missing) {
+    // Volta NVFP4: d.ok is false there (the Q2_0 setup does not fit), but the NVFP4 WW=2 kernels are
+    // set up (d.nvfp4) - the pair is covered without d.ok on this card.
+    const bool volta_nvfp4 = d.t75 && d.nvfp4 && g.gu_type == T_NVFP4 && g.d_type == T_NVFP4;
+    if (!volta_nvfp4 && (!d.ok || !gu_covered(g.gu_type) || (!d_covered_on(g.d_type, d) && !kqd_pair) || t75_missing)) {
         std::fprintf(stderr, "prefill fused experts (native): types %d / %d are not covered here\n", g.gu_type, g.d_type);
         std::exit(1);
     }
