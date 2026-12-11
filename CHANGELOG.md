@@ -1,5 +1,42 @@
 # Changelog
 
+## v0.7.4 — Volta DP4A fallback, f16 decode experiment, fair admission — 2026-12-12
+
+Source: `main` at this commit (fork of `dardeaw/strata-mxfp4-rdna` v0.7.3 plus
+the Volta decode/admission patches below). Verified on dual Tesla
+V100-SXM2-16GB (sm_70): Qwen4-35B-A3B NVFP4 decode 133.6 tok/s (code 146.2 /
+prose 122.0 with spec 4 + batch-mtp), vision working; TG ceiling on this
+path is ~135-140 (measured three ways, see below).
+
+### Changes since v0.7.3
+- **fix(volta)**: fused NVFP4 prefill on sm_70 — the `native_kernel` body
+  and helpers were wrapped in `#if __CUDA_ARCH__ >= 750`, so sm_70
+  instantiated empty shells (setup passed, output uninitialized, NaN
+  logits over ~400 tokens). Guards relaxed to `>= 700` for the kernel
+  body, `convert`/`load_unit`, the kq_lean block and `ldsm4` (plain-load
+  emulation via shuffles on sm_70), with DP4A (`__dp4a`) `mma16`/`mma32`
+  replacing the sm_75+ s8 `mma.sync` (Volta has no `m8n8k16`, no `ldmatrix`).
+  `setup_ww` gains `allow_ptx70` for sm_70 cubins, and `dev_info()` runs an
+  independent Volta NVFP4 setup block regardless of the Q2_0 `d.ok` gate.
+  NaN gone; fused DP4A prefill measures ~2009 tok/s at 3K (slower than the
+  FP16 path's 2394 — PD is a tensor-core story, tracked separately).
+- **feat(volta, experiment)**: HMMA.884 (`m8n8k4`) f16 tensor-core NVFP4
+  gate/up + down decode kernels (`STRATA_NVFP4_F16_DEC=1`, register
+  operands, quad-pair layout from `split/src/moe_mma.cuh`). Correct and
+  NaN-free, but 126.0 tok/s — slower than DP4A's 133.6: decode's M per
+  expert is ~1 (spec window of 5 tokens), so the 8x8 tile wastes 7/8.
+  Kept env-gated for reference; production stays DP4A.
+- **feat(serve)**: mbufo-style fair admission (`STRATA_ADMIT_FAIR=1`,
+  adapted from gufo's `AdmissionQueue` client buckets) — per-client
+  round-robin over the control-line queue (last-admitted client rotates
+  to the back; `X-Client-Id` header, else source IP), with
+  `STRATA_ADMIT_SHORT_FIRST` applying inside a bucket, due-decoder
+  priority (a decoding continuation goes before a fresh arrival), and
+  `STRATA_ADMIT_MAX_WAITING` bounding the queue (over-limit requests get
+  an immediate 503 instead of unbounded waiting). Verified: a flooding
+  client (4x256 tok) no longer starves a short request (TTFT 0.24 s);
+  ITL stays uniform across clients.
+
 ## v0.7.3 — NVFP4 on Volta (sm_70) + Qwen4-35B-A3B NVFP4/MXFP8 converter — 2026-12-12
 
 Release [`v0.7.3`](https://github.com/dardeaw/strata-nvfp4-volta/releases/tag/v0.7.3).
