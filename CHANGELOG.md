@@ -1,5 +1,32 @@
 # Changelog
 
+## v0.7.5 — Plain batch on Volta + slot-claim fairness — 2026-12-12
+
+Source: `main` at this commit (v0.7.4 plus the slot-claim patch below).
+Verified on dual Tesla V100-SXM2-16GB (sm_70) under production load:
+plain batch (no per-slot MTP drafts) serves 4-way concurrency at
+ITL 18.7 ms / ~183 tok/s net vs serial `--batch-mtp`'s 32.9 ms / ~122 tok/s,
+with the fair admission below keeping a short request from starving
+(TTFT 1.04 s under a 4-request flood, vs 5.02 s before the fix);
+`STRATA_PIPED_MTP` measured slower on this hardware (104.7 rows/s) and
+stays off.
+
+### Changes since v0.7.4
+- **feat(serve)**: slot-claim fairness under `STRATA_ADMIT_FAIR=1` — the
+  free-slot wait (`pick_slot` loop) now registers slot-waiters and gates
+  the claim through `_slot_claim_ok` (same per-client round-robin as
+  `_admit_next`: last-admitted client rotates to the back). Previously
+  the claim loop ignored the rotation entirely, so under plain batching
+  a flooding client re-took every freed slot and a short request waited
+  out the flood (5.02 s TTFT measured). With the gate: 1.04 s, and
+  4-client fairness holds (TTFT 0.19-0.61 s, uniform ITL).
+- **ops(itadmin)**: production serve switched from serial `--batch-mtp`
+  to plain batch (`STRATA_BATCH_MTP=0`, `--batch-groups 1`); the solo
+  path keeps `--spec 4` MTP. `PIPED_MTP` needs
+  `STRATA_BATCH_SELF_COMMIT=0` to engage at all (the CUDA parallel
+  defaults set it to 1) — measured and rejected, documented in
+  OPTIMIZATION.md.
+
 ## v0.7.4 — Volta DP4A fallback, f16 decode experiment, fair admission — 2026-12-12
 
 Source: `main` at this commit (fork of `dardeaw/strata-mxfp4-rdna` v0.7.3 plus

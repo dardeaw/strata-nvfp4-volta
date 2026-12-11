@@ -1153,6 +1153,7 @@ class StrataEngine:
             self.admitting = 0                          # #1603: ... and those that gave the lines back to wait for a slot
             self.par_counters = {"queued": 0, "queue_wait_s": 0.0}
             self.wait_lens: list[list[int]] = []        # ... their prompt lengths (a long read gives way to short ones)
+            self.slot_waiters: list[list] = []          # STRATA_ADMIT_FAIR: [client, arrival, cancel] waiting for a free slot
             self.arrivals = collections.deque(maxlen=64)   # monotonic times of the last requests that came for the control lines (STRATA_COALESCE_*)
             self.ctl_epoch = 0                          # how often the control lines were taken
             self.ctl = threading.Lock()                 # one admission or solo request on the control lines at a time
@@ -2195,6 +2196,26 @@ class StrataEngine:
             print(f"[strata] coalesce: {len(picked)} waiting prompt(s) ({total - len(lead_prompt)} tokens) read with this "
                   f"request's {len(lead_prompt)}", flush=True)
 
+    def _slot_claim_ok(self, client):
+        """STRATA_ADMIT_FAIR (the caller holds slot_cv): may `client` take a free slot now? Round-robin
+        over the slot-waiters' clients, starting after the last admitted client (same rotation as
+        _admit_next): only the leader client's waiters may claim; a leader with no waiter left is
+        skipped. Off (FAIR unset): whoever grabs pick_slot first, as before."""
+        if not ADMIT_FAIR or not self.slot_waiters:
+            return True
+        clients = []
+        for w in self.slot_waiters:
+            if w[0] not in clients:
+                clients.append(w[0])
+        if len(clients) == 1:
+            return client in clients
+        last = getattr(self, "_admit_last_client", None)
+        if last in clients:
+            leader = clients[(clients.index(last) + 1) % len(clients)]
+        else:
+            leader = clients[0]
+        return client == leader
+
     def _due_waiting(self, mine):
         """A continuation (new=False: a request already holding a slot, coming back for the control lines)
         is waiting: mbufo's due decoders go before a fresh arrival, so a running stream is not kept
@@ -2500,14 +2521,27 @@ class StrataEngine:
                         # that gave way (BYIELD) and needs them to go on, so waiting with them is a deadlock - long,
                         # long, short at 0.25 s steps under parallel: 2 (ENGINE_REVIEW finding 1, reproduced in 0.1.41).
                         pick_t0 = time.monotonic()      # (Inkling: how long a pass may wait for its own conversation's slot, see pick_slot)
+                        _sw = None
+                        if ADMIT_FAIR:
+                            _sw = [getattr(cancel, "_strata_client", None) or "anonymous", pick_t0, cancel]
+                            with self.slot_cv:
+                                self.slot_waiters.append(_sw)
                         while True:
                             deadline = getattr(cancel, "_strata_queue_deadline", None)
                             if deadline is not None and time.monotonic() >= deadline:
+                                if _sw is not None:
+                                    with self.slot_cv:
+                                        if _sw in self.slot_waiters:
+                                            self.slot_waiters.remove(_sw)
                                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                             patience = pick_t0 + self.OWN_SLOT_WAIT_S
                             with self.slot_cv:
                                 slot = self.pick_slot(prompt, patience_until=patience)
+                                if slot is not None and not self._slot_claim_ok(_sw[0] if _sw else "anonymous"):
+                                    slot = None       # STRATA_ADMIT_FAIR: another client's turn first
                                 if slot is not None:
+                                    if _sw is not None and _sw in self.slot_waiters:
+                                        self.slot_waiters.remove(_sw)
                                     self.slot_busy[slot] = True
                                     self.slot_claims.add(slot)
                                     if admit_wait:
@@ -2539,6 +2573,10 @@ class StrataEngine:
                                     wait_remaining = deadline - time.monotonic() if deadline is not None else 1.0
                                     self.slot_cv.wait(timeout=min(1.0, max(0, wait_remaining)))
                             if cancel.is_set():
+                                if _sw is not None:
+                                    with self.slot_cv:
+                                        if _sw in self.slot_waiters:
+                                            self.slot_waiters.remove(_sw)
                                 return
                             if not holding:
                                 ok = yield from self._take_control(cancel, len(prompt))
