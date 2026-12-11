@@ -2461,6 +2461,243 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
     else row_dot_40_sub8<TD, NC, EXACT_N, STAGE_GRID>(row, x, off, n, t, s, s_grid);
 }
 
+// ---------------------------------------------------------------- Volta f16 tensor-core NVFP4 down (sm_70, TD == 40 only)
+#if !defined(__HIPCC__)
+// Volta has no s8 tensor-core mma (m8n8k16 is sm_75+) and no m16n8k8 f16 either (sm_75+);
+// its f16 tensor shape is HMMA.884 = mma.sync.aligned.m8n8k4 (split/src/moe_mma.cuh runs
+// the prompt path's routed experts on it on a V100). The DP4A row dots cap V100 decode at
+// ~135 tok/s while the f16 tensor cores (125 TFLOPS) idle; this kernel runs the same NVFP4
+// down projection on HMMA.884: one warp computes 16 output rows x GRP_NC tokens (padded to
+// 8) per entry chunk, weights decoded from NVFP4 blocks into a shared f16 tile, activations
+// from the q8_1 blocks. Quad-pair layout and accumulator writeback follow moe_mma.cuh's
+// HMMA.884 path. Numerical parity with the DP4A path is at fp16 rounding level, NOT
+// bit-exact - decode only, opt-in via STRATA_NVFP4_F16_DEC.
+__device__ __forceinline__ void mma_884(float (&d)[8], unsigned a0, unsigned a1, unsigned b0, unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 750
+    asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, "
+                 "{%0,%1,%2,%3,%4,%5,%6,%7};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
+                 : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+#else
+    (void) a0; (void) a1; (void) b0; (void) b1;
+#endif
+}
+// One E2M1 code (nibble) times its sub-block scale, as f16: kvalues_fp4 holds the doubled
+// E2M1 values, halved by ue4m3_to_f32_half exactly as vec_dot_nvfp4_q8_1.
+__device__ __forceinline__ __half nvfp4_f16_val(uint8_t nib, float sc) {
+    static const float kE2M1[16] = {0.f,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12};
+    return __float2half(kE2M1[nib & 15] * 0.5f * sc);
+}
+__global__ void __launch_bounds__(256) native_down_f16_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                            const int32_t* __restrict__ grp_start,
+                                                            const int32_t* __restrict__ n_groups,
+                                                            const int32_t* __restrict__ ent_dst,
+                                                            const block_q8_1* __restrict__ hq, NativeExpertLayout L,
+                                                            float* __restrict__ out) {
+    const int ng = *n_groups;
+    if ((int) blockIdx.y >= ng) return;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = blockIdx.x * 128 + warp * 16;
+    const int hb = (int) (L.n_ff / 32);
+    const int nb64 = (int) (L.n_ff / 64);
+    // HMMA.884 quad-pair lane roles (moe_mma.cuh): q = (lane >> 2) & 3 (0..3), rl = (lane & 3) + ((lane >> 4) & 1) * 4.
+    // A tile row for this lane: 16 (q >> 1) + rl; its token tile: 8 (q & 1) (only tile 0 used, NC <= 4 padded).
+    const int q = (lane >> 2) & 3, rl = (lane & 3) + ((lane >> 4) & 1) * 4;
+    const int sw4 = (q & 1) << 2;
+    __shared__ __half sA[16 * 16];
+    __shared__ __half sB[16][16];
+    __shared__ float sOut[16 * 16];
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        if (e0 >= e1) continue;
+        const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+        const float sd = L.tail_off ? ld_tail_f32(blob, L.tail_off, 2) : 1.0f;
+        for (int e = e0; e < e1; e += GRP_NC) {
+            const int n = min(GRP_NC, e1 - e);
+            float acc[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) acc[j] = 0.0f;
+            for (int kb = 0; kb < nb64; ++kb) {
+                for (int s = 0; s < 4; ++s) {          // sub-block: 16 values, one UE4M3 scale
+                    // stage A: 16 rows x 16 values of sub-block s, block kb (split-half packing)
+                    {
+                        const int rr = lane >> 1;
+                        const int grow_r = min(row0 + rr, (int) L.n_embd - 1);
+                        const block_nvfp4* bb = (const block_nvfp4*) (blob + L.down_off + (size_t) grow_r * L.d_row) + kb;
+                        const float sc = ue4m3_to_f32_half(bb->d[s]);
+                        const uint8_t* qp = bb->qs + s * 8;
+                        const int vv = (lane & 1) * 4;
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const uint8_t byte = qp[j + vv];
+                            sA[rr * 16 + j + vv] = nvfp4_f16_val(byte & 15, sc);
+                            sA[rr * 16 + 8 + j + vv] = nvfp4_f16_val(byte >> 4, sc);
+                        }
+                    }
+                    __syncwarp();
+                    // stage B: 8 tokens (padded) x 16 values of the sub-block; each lane writes
+                    // 4 consecutive values of one token (32 lanes x 4 = 128 = 8 x 16)
+                    {
+                        const int tok = lane >> 2, vv = (lane & 3) * 4;
+                        const block_q8_1* qb = hq + (size_t) (e + min(tok, n - 1)) * hb + kb * 2 + s / 2;
+                        const float ds = __low2float(qb->ds);
+                        const int8_t* qs = qb->qs + (s & 1) * 16 + vv;
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j)
+                            sB[tok][vv + j] = tok < n ? __float2half((float) qs[j] * ds) : __half(0.0f);
+                    }
+                    __syncwarp();
+                    if (lane >= 16) {   // the padding token tile (rows 8..15): never staged, keep 0
+                        const int rr = lane - 16;
+                        #pragma unroll
+                        for (int j = 0; j < 16; ++j) sB[8 + rr][j] = __half(0.0f);
+                    }
+                    __syncwarp();
+                    // operand loads: moe_mma.cuh's HMMA.884 path - arow/bcol rows of the tiles,
+                    // 16-byte loads (8 f16) per k8 half, split into two k4 mmas
+                    {
+                        const __half* arow = &sA[((q >> 1) * 8 + rl) * 16];
+                        const __half* bcol = &sB[(q & 1) * 8 + (rl ^ sw4)][0];
+                        #pragma unroll
+                        for (int h = 0; h < 2; ++h) {
+                            const uint4 A = *reinterpret_cast<const uint4*> (arow + 8 * h);
+                            const uint4 B = *reinterpret_cast<const uint4*> (bcol + 8 * h);
+                            mma_884(acc, A.x, A.y, B.x, B.y);
+                            mma_884(acc, A.z, A.w, B.z, B.w);
+                        }
+                    }
+                    __syncwarp();
+                }
+            }
+            // accumulator writeback (moe_mma.cuh's formula): rows r0 and r0+2, cols cb, cb+1,
+            // cb+4, cb+5 in the order (r0,cb) (r0,cb+1) (r1,cb) (r1,cb+1) (r0,cb+4) (r0,cb+5)
+            // (r1,cb+4) (r1,cb+5), with the token swizzle undone by ^ sw4
+            {
+                const int r0 = (lane & 1) + ((lane >> 4) & 1) * 4, cb = lane & 2;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int row = (q >> 1) * 8 + r0 + ((j >> 1) & 1) * 2;
+                    const int tok = ((q & 1) * 8 + cb + (j & 1) + ((j >> 2) & 1) * 4) ^ sw4;
+                    sOut[tok * 16 + row] = acc[j];
+                }
+            }
+            __syncwarp();
+            if (lane < 16) {
+                const int r = row0 + lane;
+                if (r < (int) L.n_embd)
+                    #pragma unroll
+                    for (int c = 0; c < GRP_NC; ++c)
+                        if (c < n) out[(size_t) ent_dst[e + c] * L.n_embd + r] = sOut[c * 16 + lane] * sd;
+            }
+            __syncwarp();
+        }
+    }
+}
+#endif
+
+// Volta f16 tensor-core NVFP4 gate/up (sm_70, TG == 40): the gate/up twin of the down
+// kernel above. Operands are built in registers (no shared A/B tiles): each lane decodes
+// its own fragment words straight from the NVFP4 blocks / q8_1 activations - the moe_mma
+// prompt path's register-operand pattern that avoids the shared-bandwidth wall on V100.
+__global__ void __launch_bounds__(256) native_gu_f16_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                          const int32_t* __restrict__ grp_start,
+                                                          const int32_t* __restrict__ n_groups,
+                                                          const int32_t* __restrict__ ent_tok,
+                                                          const block_q8_1* __restrict__ xq, NativeExpertLayout L,
+                                                          float* __restrict__ gate, float* __restrict__ up) {
+    const int ng = *n_groups;
+    if ((int) blockIdx.y >= ng) return;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = blockIdx.x * 128 + warp * 16;
+    const int xb = (int) (L.n_embd / 32);
+    const int nb64 = (int) (L.n_embd / 64);
+    const int q = (lane >> 2) & 3, rl = (lane & 3) + ((lane >> 4) & 1) * 4;
+    const int sw4 = (q & 1) << 2;
+    __shared__ float sOut[16 * 16];
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        if (e0 >= e1) continue;
+        const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+        for (int e = e0; e < e1; e += GRP_NC) {
+            const int n = min(GRP_NC, e1 - e);
+            float acc[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) acc[j] = 0.0f;
+            // this lane's row (quad-pair layout): rows 16(q>>1) + rl of the warp's 16-row tile
+            const int myrow = row0 + (q >> 1) * 8 + rl;
+            const bool is_up = myrow >= (int) L.n_ff;
+            const int r = is_up ? myrow - (int) L.n_ff : myrow;
+            const int grow_r = min(r, (int) L.n_ff - 1);
+            const uint8_t* wrow = blob + (is_up ? L.up_off : 0) + (size_t) grow_r * L.gu_row;
+            const float tail_sc = L.tail_off ? ld_tail_f32(blob, L.tail_off, is_up ? 1 : 0) : 1.0f;
+            for (int kb = 0; kb < nb64; ++kb) {
+                for (int s = 0; s < 4; ++s) {
+                    const block_nvfp4* bb = (const block_nvfp4*) wrow + kb;
+                    const float sc = ue4m3_to_f32_half(bb->d[s]);
+                    // A fragment words for this lane: values [4*tig..4*tig+3] (low nibbles of
+                    // bytes 4*tig.. of the sub-block) and [8+4*tig..+3] (high nibbles), split
+                    // into two k4 halves. Byte j of the sub-block: low nibble = value j.
+                    const int tig = lane & 3;
+                    __half2 ah[2][2];   // [k4 half][value pair]
+                    {
+                        const uint8_t* qp = bb->qs + s * 8;
+                        const int b0 = 4 * tig;
+                        #pragma unroll
+                        for (int p2 = 0; p2 < 2; ++p2) {
+                            const uint8_t by0 = qp[b0 + 2 * p2], by1 = qp[b0 + 2 * p2 + 1];
+                            ah[0][p2] = __floats2half2_rn((float) nvfp4_f16_val(by0 & 15, sc), (float) nvfp4_f16_val(by1 & 15, sc));
+                            ah[1][p2] = __floats2half2_rn((float) nvfp4_f16_val(by0 >> 4, sc), (float) nvfp4_f16_val(by1 >> 4, sc));
+                        }
+                    }
+                    // B fragment words: this lane's token tile row = (q&1)*4 + (rl ^ sw4) is its
+                    // column; values [4*tig..+3] from that token's q8_1 block
+                    const int tok = (q & 1) * 4 + (rl ^ sw4);
+                    __half2 bh[2][2];
+                    {
+                        const block_q8_1* qb = xq + (size_t) ent_tok[e + min(tok, n - 1)] * xb + kb * 2 + s / 2;
+                        const float ds = __low2float(qb->ds);
+                        const int8_t* qs = qb->qs + (s & 1) * 16 + 4 * tig;
+                        if (tok < n) {
+                            bh[0][0] = __floats2half2_rn((float) qs[0] * ds, (float) qs[1] * ds);
+                            bh[0][1] = __floats2half2_rn((float) qs[2] * ds, (float) qs[3] * ds);
+                            bh[1][0] = __floats2half2_rn((float) qs[8] * ds, (float) qs[9] * ds);
+                            bh[1][1] = __floats2half2_rn((float) qs[10] * ds, (float) qs[11] * ds);
+                        } else {
+                            bh[0][0] = bh[0][1] = bh[1][0] = bh[1][1] = __floats2half2_rn(0.0f, 0.0f);
+                        }
+                    }
+                    mma_884(acc, *reinterpret_cast<const uint32_t*> (&ah[0][0]), *reinterpret_cast<const uint32_t*> (&ah[0][1]),
+                                 *reinterpret_cast<const uint32_t*> (&bh[0][0]), *reinterpret_cast<const uint32_t*> (&bh[0][1]));
+                    mma_884(acc, *reinterpret_cast<const uint32_t*> (&ah[1][0]), *reinterpret_cast<const uint32_t*> (&ah[1][1]),
+                                 *reinterpret_cast<const uint32_t*> (&bh[1][0]), *reinterpret_cast<const uint32_t*> (&bh[1][1]));
+                }
+            }
+            // writeback through shared (moe_mma.cuh formula), then lane<16 copies out
+            {
+                const int r0 = (lane & 1) + ((lane >> 4) & 1) * 4, cb = lane & 2;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int row = (q >> 1) * 8 + r0 + ((j >> 1) & 1) * 2;
+                    const int tok = ((q & 1) * 8 + cb + (j & 1) + ((j >> 2) & 1) * 4) ^ sw4;
+                    sOut[tok * 16 + row] = acc[j];
+                }
+            }
+            __syncwarp();
+            if (lane < 16) {
+                const int rr = row0 + lane;
+                if (rr < 2 * (int) L.n_ff) {
+                    const bool up2 = rr >= (int) L.n_ff;
+                    const int cr = up2 ? rr - (int) L.n_ff : rr;
+                    float* dst = up2 ? up : gate;
+                    #pragma unroll
+                    for (int c = 0; c < GRP_NC; ++c)
+                        if (c < n) dst[(size_t) (e + c) * L.n_ff + cr] = sOut[c * 16 + lane] * tail_sc;
+                }
+            }
+            __syncwarp();
+        }
+    }
+}
 // native_down_kernel with the entries taken GRP_NC at a time
 template<int TD, bool SUB_DOWN = true, bool STAGE_TQ = false>
 __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned long long* __restrict__ grp_ptr,
@@ -4808,6 +5045,30 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
     // the sub-16 rows (row_dot_80_sub16) assume 80 dots per row: (n_embd / qk) * ipb == 80. The APR trellis types
     // (qk 128, ipb 8: 160 dots at n_embd 2560) take the full-warp multi kernel, as before the sub-16 kernels.
     const bool g_no_sub16_gu = ::strata::kernels::g_no_sub16_gu || (L.n_embd / Fmt<TG>::qk) * Fmt<TG>::ipb != 80;
+    // Volta (sm_70) NVFP4 gate/up on f16 tensor cores (STRATA_NVFP4_F16_DEC=1), twin of the
+    // down route in launch_down: register operands, no shared tiles.
+    if constexpr (TG == 40) {
+        static const bool f16_dec = env_on("STRATA_NVFP4_F16_DEC");
+        if (f16_dec && !g_old_kernels && !split_off<TG>()) {
+            static int per_dev[64] = {};
+            int dev = 0;
+            bool is_volta = false;
+            if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+                if (!per_dev[dev]) {
+                    int maj = 0;
+                    is_volta = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && maj == 7;
+                    per_dev[dev] = is_volta ? 2 : 1;
+                } else is_volta = per_dev[dev] == 2;
+            }
+            if (is_volta) {
+                static bool once = false;
+                if (!once) { once = true; std::fprintf(stderr, "strata: NVFP4 f16 gate/up kernel taking TG=40 (n_embd=%d n_ff=%d)\n", L.n_embd, L.n_ff); }
+                const dim3 g16((unsigned) ((2 * L.n_ff + 127) / 128), grid.y);
+                native_gu_f16_kernel<<<g16, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+                return;
+            }
+        }
+    }
     if constexpr (!kSplit<TG>) native_gu_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     else if (g_old_kernels || split_off<TG>()) native_gu_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     else if constexpr (kStageIqGrid<TG>) {
@@ -4886,6 +5147,31 @@ template<int TD>
 void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
                  float* out) {
+    // Volta (sm_70) NVFP4 down on f16 tensor cores (STRATA_NVFP4_F16_DEC=1): the DP4A row dots
+    // cap V100 decode (no s8 mma before Turing); this route is the fp16-level twin of the
+    // sub8 kernel below. Falls through to the DP4A kernels on any other card / when unset.
+    if constexpr (TD == 40) {
+        static const bool f16_dec = env_on("STRATA_NVFP4_F16_DEC");
+        if (f16_dec && !g_old_kernels && !split_off<TD>()) {
+            static int per_dev[64] = {};
+            int dev = 0;
+            bool is_volta = false;
+            if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+                if (!per_dev[dev]) {
+                    int maj = 0;
+                    is_volta = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && maj == 7;
+                    per_dev[dev] = is_volta ? 2 : 1;
+                } else is_volta = per_dev[dev] == 2;
+            }
+            if (is_volta) {
+                static bool once = false;
+                if (!once) { once = true; std::fprintf(stderr, "strata: NVFP4 f16 down kernel taking TD=40 (n_embd=%d n_ff=%d)\n", L.n_embd, L.n_ff); }
+                const dim3 g16((unsigned) ((L.n_embd + 127) / 128), grid.y);
+                native_down_f16_kernel<<<g16, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                return;
+            }
+        }
+    }
     if constexpr (!kSplit<TD>) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if (g_old_kernels || split_off<TD>()) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if constexpr (kTqType<TD>) {   // the trellis down types: the codebook staged where tq_stage_on() or tq_sub8_on()
