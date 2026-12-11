@@ -2404,6 +2404,22 @@ bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
 }
 #endif
 
+#if !defined(__HIPCC__)
+// CUDA builds use the Q4 WMMA staging below without the HIP definitions (WCH lives in the HIP block above); keep the
+// shared constants visible so the CUDA Q4 kernel compiles. The HIP build keeps its single definitions above.
+constexpr int WCH = 32;
+constexpr int PA_TRIM_DEFAULT = 2;
+constexpr int PA_KL = 8;
+#define PA_KOFF(half) ((half) * 8)
+#define PA_ROW(i, half) ((half) * 8 + (i))
+typedef _Float16 wh8 __attribute__((ext_vector_type(PA_KL)));
+typedef float wf8 __attribute__((ext_vector_type(8)));
+std::atomic<bool> g_wmma_failed{false};
+#ifndef STRATA_PA_WMMA
+#define STRATA_PA_WMMA 0
+#endif
+#endif
+
 // Staging for a chunk's V side: this wave's 64 dims of each cell, stored as raw 32 bytes (16B block 0 + 16B block 1),
 // plus the two block scales (block 2*warp holds dims [dim0,dim0+32), block 2*warp+1 holds [dim0+32,dim0+64)).
 template <int R>
@@ -2833,8 +2849,10 @@ __device__ __forceinline__ void prompt_attn_wmma_body_q4(const float* __restrict
                 }
             }
         }
-#else
+#elif defined(__HIPCC__)
     __builtin_trap();
+#else
+    return;
 #endif
 }
 

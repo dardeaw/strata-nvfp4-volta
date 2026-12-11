@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.7.3 — NVFP4 on Volta (sm_70) + Qwen4-35B-A3B NVFP4/MXFP8 converter — 2026-12-12
+
+Release [`v0.7.3`](https://github.com/dardeaw/strata-nvfp4-volta/releases/tag/v0.7.3).
+Source: `main` at this commit (fork of `dardeaw/strata-mxfp4-rdna` v0.7.2 plus
+the Volta NVFP4 patches below). Verified on dual Tesla V100-SXM2-16GB
+(sm_70): NVFP4 decode + fused W4A8 prefill serve Qwen4-35B-A3B NVFP4 at
+code 146 / prose 122 tok/s with vision (own `strata-vision` + Qwen4 mmproj).
+
+### Changes since v0.7.2
+- **feat(engine)**: NVFP4 fused prefill on Volta — `moe_fused_iq.cu`
+  `dev_info()` now admits sm_70 when `STRATA_PF_FUSED_NVFP4=1` (WW=2 setups
+  for `T_NVFP4`), and `native_supported()` accepts NVFP4 there; the
+  unguarded HIP-only `d_covered()` first clause is fenced for CUDA.
+- **fix(engine)**: `qsa_prompt_attn.cu` CUDA build — expose the
+  `WCH`/`PA_*`/`g_wmma_failed` definitions the RDNA4 WMMA block hid from
+  the CUDA Q4 kernel, and guard the host-only `__builtin_trap()` out of
+  `__device__` code.
+- **feat(converter)**: Qwen4-35B-A3B ModelOpt checkpoints convert end to
+  end — `Qwen4MoeForConditionalGeneration`/`Qwen4MoeForCausalLM` aliases
+  in `conversion/__init__.py` + `qwen4exp.py` register routing, and
+  `_generate_nvfp4_tensors` skips MXFP8 group-32 rows (ggml NVFP4 blocks
+  are group-16) while `dequant_model` dequantizes them
+  (`weight.float() * 2^(code-127)`, OCP E8M0) for Q8_0 output.
+- **docs**: OPTIMIZATION handbook gains the V100 NVFP4 A/B record (spec 4
+  + batch-mtp beats the RDNA sealed set; adapt is a no-op once every
+  expert fits) and the vision wiring (Qwen4 mmproj + own `strata-vision`).
+
+
 ## v0.7.2 — Repeated-History Dedup & MAX_T=32 Source Preservation — 2026-12-11
 
 Release [`v0.7.2`](https://github.com/dardeaw/strata-mxfp4-rdna/releases/tag/v0.7.2).

@@ -553,9 +553,24 @@ class ModelBase:
                 else:
                     raise NotImplementedError(f"Quant format {quant_format!r} for method {quant_method!r} is not yet supported")
             elif quant_method == "modelopt":
-                # Mixed-precision ModelOpt models: NVFP4 tensors are handled by
-                # _generate_nvfp4_tensors; FP8 tensors have 1D weight_scale and
-                # are dequantized here. k/v scale tensors are unused.
+                # Mixed-precision ModelOpt models: group-16 NVFP4 tensors are handled by
+                # _generate_nvfp4_tensors; FP8 tensors are dequantized here. k/v scale
+                # tensors are unused.
+                # The Qwen4 linear-attention projections are MXFP8 (quant_algo MXFP8,
+                # group_size 32): the weights are float8_e4m3fn (NOT nibble-packed) and the
+                # per-group scales are uint8 E8M0 codes, value = 2^(code-127) (OCP MXFP8 spec;
+                # verified against the checkpoint). _generate_nvfp4_tensors skips them (group
+                # != 16), so they arrive here still quantized: dequantize them to float and let
+                # tensor_force_quant write them as Q8_0.
+                def dequant_mxfp8(wgen, sgen, gs):
+                    def load():
+                        w = wgen().float()
+                        s = sgen()
+                        code = s.view(torch.uint8).to(torch.int32) - 127
+                        scb = (2.0 ** code.float()).view(w.shape[0], -1, 1)
+                        return (w.view(w.shape[0], -1, gs) * scb).reshape(w.shape)
+                    return load
+
                 for name in self.model_tensors.keys():
                     if name.endswith(".weight_scale"):
                         weight_name = name.removesuffix("_scale")
@@ -564,9 +579,28 @@ class ModelBase:
                             continue
                         w = self.model_tensors[weight_name]
                         s = self.model_tensors[name]
+                        # Peek shapes without materializing twice: MXFP8 rows are float8 weights
+                        # with a uint8 2D E8M0 scale; FP8 rows keep the simple path below.
+                        w_peek = w()
+                        s_peek = s()
+                        is_mxfp8_row = (
+                            w_peek.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+                            and s_peek.dtype == torch.uint8
+                            and s_peek.ndim == 2
+                            and w_peek.ndim == 2
+                            and s_peek.shape[1] > 0
+                            and w_peek.shape[1] % s_peek.shape[1] == 0
+                        )
+                        if is_mxfp8_row:
+                            gs = w_peek.shape[1] // s_peek.shape[1]
+                            self.model_tensors[weight_name] = dequant_mxfp8(lambda w=w: w(), lambda s=s: s(), gs)
+                            tensors_to_remove.append(name)
+                            if self._fp8_as_q8:
+                                self._fp8_dequantized.add(weight_name)
+                            continue
                         is_fp8_weight = False
                         if self._fp8_as_q8:
-                            is_fp8_weight = w().dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+                            is_fp8_weight = w_peek.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
                         self.model_tensors[weight_name] = lambda w=w, s=s: dequant_simple(w(), s(), None)
                         tensors_to_remove.append(name)
                         if is_fp8_weight:
@@ -835,6 +869,15 @@ class ModelBase:
             # Skip non-NVFP4 tensors (e.g. FP8 with per-channel 1D scales)
             if scale.ndim < 2:
                 continue
+
+            # Skip MXFP8 rows (ModelOpt MXFP8 linear-attention projections in Qwen4-35B-A3B):
+            # quant_algo MXFP8, group_size 32, float8 weights + uint8 E8M0 scales. ggml's NVFP4
+            # super-block is group-16 nibble-packed, so these cannot pack losslessly; leave them
+            # for dequant_model, which dequantizes them to float for Q8_0 output.
+            if weight.ndim == 2 and scale.ndim == 2 and scale.shape[1] > 0:
+                group = weight.shape[1] * 2 // scale.shape[1]
+                if group != 16:
+                    continue
 
             scale2 = LazyTorchTensor.to_eager(self.model_tensors.get(scale2_name, lambda: torch.tensor(1.0))())
             input_scale = LazyTorchTensor.to_eager(self.model_tensors.get(input_scale_name, lambda: torch.tensor(1.0))())

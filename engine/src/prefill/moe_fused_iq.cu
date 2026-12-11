@@ -2984,7 +2984,11 @@ const DevInfo& dev_info() {
     cudaDeviceGetAttribute(&d.sms, cudaDevAttrMultiProcessorCount, dev);
     // Turing (sm_75): the same kernels with plain copies and m8n8k16 MMAs, opt-in (STRATA_PF_FUSED_SM75=1)
     static const bool sm75 = [] { const char* v = std::getenv("STRATA_PF_FUSED_SM75"); return v != nullptr && v[0] == '1'; }();
-    if (major < 8 && !(major == 7 && minor == 5 && sm75)) return d;
+    static const bool nvfp4_volta = [] {
+        const char* v = std::getenv("STRATA_PF_FUSED_NVFP4");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (major < 8 && !((major == 7 && minor == 5 && sm75) || (major == 7 && minor == 0 && nvfp4_volta))) return d;
     int occ = 1 << 20;
     if (major < 8) {   // Turing: the canonical Q2_0 pack's kernels (the codebook formats' do not fit 64 KB at 4 warps a row)
         d.t75 = true;
@@ -3019,6 +3023,13 @@ const DevInfo& dev_info() {
                 d.q6k = true;
                 d.occ_q6k = o9;
                 d.occ_kq8 = o10;
+            }
+        }
+        if (nvfp4_volta) {
+            if (int og = 1 << 20, od = 1 << 20; setup_ww<T_NVFP4, true, 2>(og) && setup_ww<T_NVFP4, false, 2>(od)) {
+                d.nvfp4 = true;
+                d.occ_nvfp4_gu = og;
+                d.occ_nvfp4_d = od;
             }
         }
         d.occ = d.ok ? occ : 1;
@@ -3187,8 +3198,9 @@ bool gu_covered(int t) {
         ;
 }
 bool d_covered(int t) {
-    return t == T_Q2_0 || t == T_IQ4_NL || (t == T_MXFP4 && (dev_info().w12 || (f16::requested() && mxfp4_fused_on())))
+    return t == T_Q2_0 || t == T_IQ4_NL
 #if defined(__HIPCC__)
+           || (t == T_MXFP4 && (dev_info().w12 || (f16::requested() && mxfp4_fused_on())))
            || ((t == T_Q5_1 || t == T_Q8_0 || ((t == T_Q5_K || t == T_Q6_K) && D_ROWS_K % 256 == 0)) && kq_on())
 #endif
         ;
@@ -3595,7 +3607,7 @@ bool native_supported(int gu_type, int d_type) {
         }
         const DevInfo& d = dev_info();
         const bool dev_covers = fp4_avail || (d.ok && d.nvfp4);
-        return gu_type == T_NVFP4 && d_type == T_NVFP4 && env_set == 1 && mode_ok && dev_covers && !d.t75 && d.occ_nt <= 0 && !d.ws;
+        return gu_type == T_NVFP4 && d_type == T_NVFP4 && env_set == 1 && mode_ok && dev_covers && (!d.t75 || d.nvfp4) && d.occ_nt <= 0 && !d.ws;
     }
     if (d_type == T_Q8_0 && gu_type != T_Q4_K && gu_type != T_Q5_K) {
         const DevInfo& d = dev_info();
