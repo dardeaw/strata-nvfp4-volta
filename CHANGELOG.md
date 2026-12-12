@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.7.10 — V100 prompt speed, --kv-resident, batch MTP — 2026-12-13
+
+Source: `main` at this commit. Measured on dual Tesla V100-SXM2-16GB (sm_70) with `tools/bench_protocol.py --quick`.
+
+### Changes since v0.7.9
+- **perf(prompt)**: NVFP4 grouped experts on WMMA (`STRATA_PF_WMMA=1`) with a vectorized dequant (unrolled 8 rows),
+  a faster `prompt_attn_v70_kernel` (vectorized V dequant, no second zero MMA tile for 8 query heads per KV head,
+  register prefetch). Outputs are bit-identical to the old kernels in the bench harnesses (`tools/gg_bench.cpp`,
+  `tools/pa_synth_bench.cpp`). Prefill 2K/4K/8K/16K/32K tok/s: 1292/2209/2492/3474/3359 -> 2265/2417/3205/3903/4396
+  (with --kv-resident; 2152/2563/3636/4421/4840 with --kv-grow).
+- **config**: `--prefill 6144`, `STRATA_SPLIT_SMALL_OWN=3072` + `STRATA_SPLIT_SMALL_MAX=9216` (small prompts read in the
+  stages' own 3072-token buffers, nothing lent), `STRATA_SELECT_SIMT=1` (V100 block scorer, +2-3%).
+- **config**: `--kv-resident 32768` replaces `--kv-grow`, `--max-context 262144`. Cold 131K/400K/520K prompts
+  ran at 4128/2988/2634 tok/s with decode 109-118 tok/s; `--kv-grow` stopped at ~280K (`the K/V cannot grow to this
+  prompt: no VRAM is left`) and its decode fell to ~54 tok/s at 250K.
+- **config**: `STRATA_BATCH_MTP=1` with `--batch-groups 1`: slot drafters on CUDA1, 2 streams 133 -> 153 tok/s,
+  4 streams unchanged (196), decode beside a 100K prompt read 36 -> 42 tok/s. `STRATA_BATCH_DECODE_SHARE=1`.
+  Do not drop `--batch-groups 1`: the grouped pipeline runs no slot drafts and starves decode during a long prompt.
+- **tools**: `tools/warm_after_start.sh` (systemd `ExecStartPost`): two tiny chat requests after start; the first
+  2K prompt then reads at ~2150 tok/s instead of ~1530.
+- **known**: the first short prompt after a very long one reads ~40% slower once; `--rope-scaling yarn --rope-scale 2`
+  is still in the config although the context is now 262144.
+
 ## v0.7.9 — Elastic K/V (--kv-grow) on layer splits and --batch (per-device VMM) — 2026-12-12
 
 Source: `main` at this commit. Verified on dual Tesla V100-SXM2-16GB (sm_70):
