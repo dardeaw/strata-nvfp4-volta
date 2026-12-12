@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.7.7 — Default serve config: 512K context, --batch 4, --kv k8v4 — 2026-12-12
+
+Source: `main` at this commit. The reference deployment (dual Tesla
+V100-SXM2-16GB, sm_70) now serves `--max-context 524288 --kv k8v4 --batch 4`;
+health reports `max_context: 524288` and generation works on the k8v4 path.
+
+### Changes since v0.7.6
+- **config**: new `config/qwen4-nvfp4-v100.example.json` reference config for
+  Qwen4-35B-A3B NVFP4 on dual V100 — 524288 context (was 262144),
+  `--kv k8v4` (INT8 K + rotated Q4_0 V, 816 B/cell; was `int8`), plain
+  `--batch 4` with `STRATA_BATCH_MTP=0`, `--pipeline-windows 2`,
+  `STRATA_MIXED_PIECE=2048`. Batch stays 4 on purpose: the 5th concurrent
+  request queues for a slot rather than widening every window.
+- **notes**: 524288 is past the model's trained 262144 context and this
+  config enables no rope scaling, so positions past 262144 are extrapolated
+  (the engine warns at start-up). For trained behaviour at 512K, add
+  `--rope-scaling yarn --rope-scale 2`.
+
 ## v0.7.6 — Pipelined windows take the doorbell variant during a prompt loan + mixed prefill toggle — 2026-12-12
 
 Source: `main` at this commit. Verified on dual Tesla V100-SXM2-16GB (sm_70):
