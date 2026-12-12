@@ -1,5 +1,5 @@
 {
-  "_comment": "Default serve config for Qwen4-35B-A3B NVFP4 on dual Tesla V100 (sm_70). 262144 context, --batch 4 with batch MTP, --kv k8v4 (INT8 K + rotated Q4_0 V) with --kv-resident 32768 (K/V streamed from pinned RAM; --kv-grow ran out of VRAM at ~280K and its per-slot growth cost ~41 KB/cell). Adjust exe/cwd/paths for your rig; keep --batch-groups 1 (without it the pipelined slot groups run no MTP and decode stalls during a long prompt). Pair with tools/warm_after_start.sh as an ExecStartPost so the first request after start does not pay ~0.4 s of cold-start cost.",
+  "_comment": "Default serve config for Qwen4-35B-A3B NVFP4 on dual Tesla V100 (sm_70). 262144 context, --batch 4 with batch MTP, --kv k8v4 (INT8 K + rotated Q4_0 V) with --kv-resident 32768 (K/V streamed from pinned RAM; --kv-grow ran out of VRAM at ~280K and its per-slot growth cost ~41 KB/cell). Adjust exe/cwd/paths for your rig; keep --batch-groups 1 (without it the pipelined slot groups run no MTP and decode stalls during a long prompt). Pair with tools/warm_after_start.sh as an ExecStartPost so the first request after start does not pay ~0.4 s of cold-start cost. reasoning_effort \"none\" makes requests that name no thinking level run without thinking; a request's own reasoning_effort (low/high/xhigh) or chat_template_kwargs still wins. (\"off\" is not a valid value in the run config: none|low|medium|high|xhigh.)",
   "exe": "/path/to/strata-nvfp4-volta/build-nvfp4-32/strata",
   "cwd": "/path/to/strata",
   "model_name": "qwen4-35b-a3b-nvfp4-v100",
@@ -72,5 +72,6 @@
     "STRATA_SPLIT_SMALL_MAX": "9216",
     "STRATA_SELECT_SIMT": "1"
   },
-  "parallel": 2
+  "parallel": 2,
+  "reasoning_effort": "none"
 }

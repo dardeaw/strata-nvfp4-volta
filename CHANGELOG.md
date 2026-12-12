@@ -22,6 +22,7 @@ Source: `main` at this commit. Measured on dual Tesla V100-SXM2-16GB (sm_70) wit
   2K prompt then reads at ~2150 tok/s instead of ~1530.
 - **config**: `--rope-scaling yarn --rope-scale 2` removed: it only extends the trained 262144 context to 524288, and the
   context is now 262144. Production answers and speed unchanged on the bench set.
+- **config**: `"reasoning_effort": "none"` in the run config: requests that name no thinking level run non-thinking (verified: 13 tokens, no reasoning; `low`/`high`/`xhigh` still think). `off` is rejected by the config parser, use `none`.
 - **known**: the first short prompt after a very long one reads ~40% slower once.
 
 ## v0.7.9 — Elastic K/V (--kv-grow) on layer splits and --batch (per-device VMM) — 2026-12-12
