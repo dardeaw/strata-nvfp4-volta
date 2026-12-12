@@ -21796,7 +21796,14 @@ int main(int argc, char** argv) {
                 };
                 bool conc_read = false;   // run_conc: the slots decode beside the read, so the share stays off for all of it
                 auto run = [&](int64_t q, int64_t r) -> bool {
-                    if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
+                    // Mixed (STRATA_MIXED_PIECE): do not force_chunk at all. piece_now() already
+                    // cut the read on the buffer-chunk grid, so each run is whole chunks exactly as
+                    // an unforced read of this segment would run; forcing here (any flags) desyncs
+                    // the layer-split stage pipeline (layer N never rang, measured). Only the
+                    // engine's own pipe plan (planned) forces, as before.
+                    if (!(!piped && o.batch > 0 && batch_on() &&
+                          std::getenv("STRATA_MIXED_PIECE") != nullptr) && planned)
+                        sp.force_chunk(plan.chunk, plan_single, plan.chunked);
                     if (!conc_read) share_gate();   // STRATA_PREFILL_CPU_SHARE_BATCH: re-decided for every run (a piece beside decoding slots too)
                     bool run_ok;
                     if (!co_set.empty() && !co_tried && admit_slot >= 0 && req_imgs.empty()) {
@@ -22225,10 +22232,25 @@ int main(int argc, char** argv) {
                     return v != nullptr ? std::max(0.0, std::atof(v)) : 0.0;
                 }();
                 const bool pr_on = piped && pr_piece > 0;
+                // STRATA_MIXED_PIECE (opt-in): the serial path's mixed prefill+decode — a prompt read at
+                // --batch cuts into pieces of at most this many tokens (whole chunks) and the decoding
+                // slots get a batch window between pieces, instead of waiting out whole 16K chunks.
+                // 0 keeps the existing piece rules exactly. Off-pipeline only (the pipelined path has
+                // STRATA_PIPED_READ_PIECE); the piece still ends on the plan's chunk grid.
+                static const int64_t mixed_piece = [] {
+                    const char* v = std::getenv("STRATA_MIXED_PIECE");
+                    return v != nullptr ? (int64_t) std::max<int64_t>(0, std::atoll(v)) : (int64_t) 0;
+                }();
+                static const double mixed_floor_ms = [] {
+                    const char* v = std::getenv("STRATA_MIXED_DECODE_MIN_MS");
+                    return v != nullptr ? std::max(0.0, std::atof(v)) : 0.0;
+                }();
+                const bool mixed_on = !piped && mixed_piece > 0 && o.batch > 0;
                 auto piece_now = [&]() -> int64_t {
-                    return pr_on ? strata::program::piped_read_piece(pr_piece, C)
-                                 : strata::program::batch_read_piece(o.batch > 0, piped, !stages.empty(), batch_on(), C,
-                                                                     yield_chunks);
+                    if (pr_on) return strata::program::piped_read_piece(pr_piece, C);
+                    if (mixed_on && batch_on()) return strata::program::mixed_read_piece(mixed_piece, C);
+                    return strata::program::batch_read_piece(o.batch > 0, piped, !stages.empty(), batch_on(), C,
+                                                             yield_chunks);
                 };
                 // the slots decode through the pipeline for budget_ms, drained before the next read
                 auto piped_decode = [&](double budget_ms, std::string& err) -> bool {
@@ -22307,6 +22329,7 @@ int main(int argc, char** argv) {
                                          (long long) piece_tokens, piece_ms, (long long) q, (long long) n);
                             continue;
                         }
+                        (void) ver.ar_live(); if (pipe) (void) ver_b.ar_live();
                         const double budget =
                             strata::program::piped_decode_budget_ms(piece_ms, decode_share, pr_cap, pr_floor);
                         const int64_t rows0 = pipe_rows;
@@ -22318,8 +22341,11 @@ int main(int argc, char** argv) {
                                      std::chrono::duration<double, std::milli>(Clock::now() - td).count());
                         continue;
                     }
-                    if (decode_share <= 0.0 || !batch_on()) continue;
-                    const double budget = decode_share * std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
+                    if (!batch_on() || (decode_share <= 0.0 && !mixed_on)) continue;
+                    if (mixed_on) { (void) ver.ar_live(); if (pipe) (void) ver_b.ar_live(); }
+                    const double budget = mixed_on
+                        ? strata::program::mixed_decode_budget_ms(piece_ms, decode_share, mixed_floor_ms)
+                        : decode_share * std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
                     const auto td = Clock::now();
                     in_prompt_read = true;
                     do {

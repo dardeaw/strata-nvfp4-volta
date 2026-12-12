@@ -8,6 +8,8 @@
 using strata::program::batch_read_piece;
 using strata::program::concurrent_read_off;
 using strata::program::ConcurrentReadSetup;
+using strata::program::mixed_decode_budget_ms;
+using strata::program::mixed_read_piece;
 using strata::program::piped_decode_budget_ms;
 using strata::program::piped_read_lead_in;
 using strata::program::piped_read_piece;
@@ -73,6 +75,22 @@ int main() {
     CHECK(piped_decode_budget_ms(2000.0, 0.0, 400.0, 150.0) == 150.0);
     CHECK(piped_decode_budget_ms(2000.0, 2.0, 0.0, 0.0) == 4000.0);   // no cap
     CHECK(piped_decode_budget_ms(-5.0, -1.0, 400.0, -3.0) == 0.0);
+    // mixed_read_piece (STRATA_MIXED_PIECE): off -> 0 (the existing rules decide); whole chunks, at least one
+    CHECK(mixed_read_piece(0, 8192) == 0);
+    CHECK(mixed_read_piece(-5, 8192) == 0);
+    CHECK(mixed_read_piece(2048, 8192) == 8192);          // below one chunk: one whole chunk (never smaller: hand-off rows)
+    CHECK(mixed_read_piece(8192, 8192) == 8192);
+    CHECK(mixed_read_piece(20000, 8192) == 16384);        // rounded down to whole chunks
+    CHECK(mixed_read_piece(1 << 30, 8192) == (1 << 30));  // no cap here (unlike the pipelined piece)
+    CHECK(mixed_read_piece(5000, 0) == 5000);             // chunk 0 guarded as 1
+    CHECK(mixed_read_piece(1, 8192) == 8192);
+    for (int64_t c : {1024, 2048, 6144, 8192})
+        for (int64_t p : {1, 1000, 9000, 50000, 300000}) CHECK(mixed_read_piece(p, c) % c == 0);
+    // mixed_decode_budget_ms: share x piece, floored; negatives are 0
+    CHECK(mixed_decode_budget_ms(2000.0, 0.5, 0.0) == 1000.0);
+    CHECK(mixed_decode_budget_ms(2000.0, 0.5, 1500.0) == 1500.0);
+    CHECK(mixed_decode_budget_ms(2000.0, 0.0, 25.0) == 25.0);
+    CHECK(mixed_decode_budget_ms(-5.0, -1.0, -3.0) == 0.0);
     // piped_read_lead_in: on, beside decoding slots, within 1000 ms + the budget of the previous piecewise read's end
     CHECK(piped_read_lead_in(true, true, 0.0, 400.0));
     CHECK(piped_read_lead_in(true, true, 1400.0, 400.0));

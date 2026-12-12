@@ -1,5 +1,35 @@
 # Changelog
 
+## v0.7.6 — Pipelined windows take the doorbell variant during a prompt loan + mixed prefill toggle — 2026-12-12
+
+Source: `main` at this commit. Verified on dual Tesla V100-SXM2-16GB (sm_70):
+a 34k-token prompt reading beside a decoding short request now completes
+(64 tokens out, engine stays `loaded`) instead of dying with
+`verify: layer 24 never rang (graph finished)`; the short request's
+pre-existing chunk-boundary stalls (up to ~5.8 s gaps on a 34k cold read) are
+unchanged and are not what this release fixes.
+
+### Changes since v0.7.5
+- **fix(engine)**: `Verifier::pl_launch` (pipelined `--pipeline-windows`
+  decode) always launched the zero-doorbell (`exec_`) graph variant. When a
+  prompt loan or an adaptive swap had experts out of VRAM, `capture_all` had
+  recorded only the zero-doorbell variant, so the window waited on host
+  doorbells nobody served and the engine died with `layer 24 never rang` as
+  soon as a long prompt read beside a decoding slot. `pl_launch` now
+  refreshes the residency state first and takes the doorbell (`exec_nr_`)
+  variant while the stage is off-resident, recording it on demand if
+  `capture_all` never did (`service()` already keyed its branch off the same
+  state, so host service stays in step). This also fixes the same crash
+  without `STRATA_MIXED_PIECE` — the loan path, not the toggle, was the bug.
+- **feat(engine)**: `STRATA_MIXED_PIECE` (opt-in, serial path only) sizes the
+  prompt-read pieces beside decoding slots on the buffer-chunk grid, with
+  `STRATA_MIXED_DECODE_MIN_MS` as the decode-budget floor between pieces
+  (`mixed_read_piece` / `mixed_decode_budget_ms` in `batch_read.hpp`, covered
+  by `batch_read_test`). A piece is never forced below one buffer chunk —
+  a smaller forced chunk desyncs the layer-split stage pipeline — and the
+  residency state is refreshed at each piece boundary. Default off; unset,
+  behaviour is unchanged.
+
 ## v0.7.5 — Plain batch on Volta + slot-claim fairness — 2026-12-12
 
 Source: `main` at this commit (v0.7.4 plus the slot-claim patch below).

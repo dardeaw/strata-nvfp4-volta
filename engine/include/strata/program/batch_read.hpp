@@ -27,6 +27,23 @@ inline int64_t batch_read_piece(bool batch, bool piped, bool layer_split, bool b
     return chunks_per_piece > 0 ? chunk * chunks_per_piece : 0;
 }
 
+/// STRATA_MIXED_PIECE (opt-in): a mixed prefill+decode read cuts the prompt into pieces of at most
+/// `mixed_tokens` (rounded down to whole buffer chunks C, at least one chunk) so the decoding slots
+/// get a batch window between pieces instead of waiting out whole 16K-token chunks. 0 (or negative)
+/// keeps the piece the existing rules give — the serial path's one run / one chunk, the pipelined
+/// path's STRATA_PIPED_READ_PIECE. A piece is a whole number of chunks: the forced-chunk plan, the
+/// layer-split pipeline and the BYIELD test all keep their chunk grid (see test/batch_read_test.cpp).
+inline int64_t mixed_read_piece(int64_t mixed_tokens, int64_t chunk_c) {
+    if (mixed_tokens <= 0) return 0;
+    chunk_c = std::max<int64_t>(chunk_c, 1);
+    // Never below one buffer chunk: a forced chunk smaller than the layer-split hand-off rows
+    // desyncs the stages (the next stage never rings). Below one chunk the piece is one chunk;
+    // above it rounds down to whole chunks. (The caller's force_chunk keeps piece_len >= C.)
+    if (mixed_tokens < chunk_c) return chunk_c;
+    return (mixed_tokens / chunk_c) * chunk_c;
+}
+
+
 /// What a configuration has that keeps the concurrent read (STRATA_PIPED_CONCURRENT=1) off.
 struct ConcurrentReadSetup {
     bool prefill_help = false;      ///< STRATA_PREFILL_HELP: the idle stage's help allocates on the read's thread
@@ -73,6 +90,13 @@ inline double piped_decode_budget_ms(double piece_ms, double share, double cap_m
     double b = std::max(0.0, share) * std::max(0.0, piece_ms);
     if (cap_ms > 0.0) b = std::min(b, cap_ms);
     return std::max(b, std::max(0.0, floor_ms));
+}
+
+/// The slots' decode budget between two pieces of a mixed serial read: share x piece time, at least
+/// floor_ms (STRATA_MIXED_DECODE_MIN_MS; <= 0: no floor — one window still always runs, see the
+/// caller's do-while). Reuses the pipelined budget rule so the three interleavings share one policy.
+inline double mixed_decode_budget_ms(double piece_ms, double share, double floor_ms) {
+    return piped_decode_budget_ms(piece_ms, share, 0.0, floor_ms);
 }
 
 /// Prompts arriving back to back: a piecewise read that starts within kPipedLeadInWindowMs + budget_ms of the

@@ -6788,9 +6788,24 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     SessionState& ss = *ss_;
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
     const int sl = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;   // the variant this window's context pays off with
-    if (exec_[sl][T] == nullptr || commit_exec_ == nullptr || ev_done_ == nullptr || pl_ple_rows_.empty()) {
-        err = "verify: pipelined window not prepared (capture_all)";
-        return false;
+    // #871 follow-up: capture_all records with ar_off_ as it stood then (normally resident, so exec_ only), but a prompt
+    // loan can be in flight when this window launches: the zero-doorbell graph waits on no doorbell and never rings
+    // ("verify: layer <first> never rang (graph finished)"). Refresh first, then take the doorbell variant when the
+    // stage is off-resident now; service() keys its ar_on() branch off the same refresh, so the two stay in step.
+    refresh_ar();
+    {
+        cudaGraphExec_t& want = ar_off_ ? exec_nr_[sl][T] : exec_[sl][T];
+        if (want == nullptr && ar_off_ && exec_[sl][T] != nullptr) {
+            // the doorbell variant was never captured: record it now on this verifier's stream (nothing in flight here:
+            // fl_active_ was checked above, and capture() only records kernels, it does not launch them)
+            sel_long_ = sl;
+            if (!capture(T, err)) return false;
+            sel_long_ = 0;
+        }
+        if (want == nullptr || commit_exec_ == nullptr || ev_done_ == nullptr || pl_ple_rows_.empty()) {
+            err = "verify: pipelined window not prepared (capture_all)";
+            return false;
+        }
     }
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     const Clock::time_point t0 = Clock::now();
@@ -6824,7 +6839,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
             return false;
         }
     }
-    const cudaError_t le = cudaGraphLaunch(exec_[sl][T], cs_);
+    const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[sl][T] : exec_[sl][T], cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { if (peer_autonomous_) (void) release_gpu_waits(1000); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
     if (fl_prof_) cudaMemcpyAsync(prof_pin_, prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost, cs_);
