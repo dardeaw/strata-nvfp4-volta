@@ -22,7 +22,7 @@ Branch of `strata-mxfp4-rdna` (`qwen4-35b-a3b`) rebased onto upstream **Strata `
 
 ## Results — RX 9070 16 GB (`gfx1201`, Nobara Linux)
 
-Measured with `bench_qwen4.py qwen4-35b --quick` (`--kv q4_0`, `--max-context 131072`, `--spec 7 --draft dflash2`, `LimitMEMLOCK=infinity`, `STRATA_HC_Q8=1`, `STRATA_PF_FUSED=1`, `STRATA_PF_FUSED_MXFP4=1`, `STRATA_EXPDEC=1`, `STRATA_ADAPT_OVERLAP_RESIDENT=1`, `--adapt-async 1`):
+Measured with `tools/bench_protocol.py --quick` on RX 9070 (`--kv q4_0`, `--max-context 131072`, `--spec 7 --draft dflash2`, `LimitMEMLOCK=infinity`, `STRATA_HC_Q8=1`, `STRATA_PF_FUSED=1`, `STRATA_PF_FUSED_MXFP4=1`, `STRATA_EXPDEC=1`, `STRATA_ADAPT_OVERLAP_RESIDENT=1`, `--adapt-async 1`). `bench_protocol.py` follows the measurement rules in `docs/BENCHMARK_PROTOCOL.md` (engine timings only, fresh tokens only, streaming with usage) but is not a standard-protocol result: the official `strata bench run` is pinned to the Flash-Next profile and frozen fixtures. Run it against a serving deployment with `python3 tools/bench_protocol.py --url http://127.0.0.1:18200 --model qwen4-35b-a3b-nvfp4-v100` (drop `--quick` for the full 65K/131K ladder).
 
 | Prefill Length | Speed | Wall |
 |---:|---:|---:|

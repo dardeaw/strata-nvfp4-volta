@@ -8225,12 +8225,41 @@ constexpr int WG_BM = 64, WG_BN = 128, WG_THREADS = 256, WG_XK = 128, WG_MT = 4;
 // rows in such chunks), so every weight superblock is dequantized ONCE per chunk into shared memory (WK 256: an IQ
 // superblock through dq_dispatch; WK 128: two Q2_0 blocks, or four IQ4_NL blocks); the activations stream through a
 // BM x 128 tile.  8 warps of 32 x 32 per m-tile (2 x 2 fragments), FP32 accumulators for the chunk's m-tiles in registers.
+// NVFP4 superblock (256 values) of one row into shared memory, the tail scale applied in the same pass.  Lane = block
+// b = lane / 8 (64 values), part = lane % 8: values part * 8 .. +7 = sub-block s = part / 2, the low (part even) or high
+// (part odd) nibbles of that sub-block's 8 bytes.  The same halves dq_nvfp4 + the tail multiply produce: E2M1 (doubled) and
+// the UE4M3 half scale are exact halves, their product is rounded once (as the FP32 product was), then times the tail in half2.
+__device__ __forceinline__ void dq_nvfp4_wg(const uint8_t* rowp, int sb, __half* o, int lane, float tail) {
+    const block_nvfp4* x = reinterpret_cast<const block_nvfp4*>(rowp) + sb * 4;
+    const int b = lane >> 3, part = lane & 7, s = part >> 1, hi = part & 1;
+    const block_nvfp4& blk = x[b];
+    const uint32_t* q = reinterpret_cast<const uint32_t*>(blk.qs + s * 8);
+    const uint32_t w0 = q[0], w1 = q[1];
+    const __half2 sc2 = __half2half2(__float2half_rn(ue4m3_to_f32_half(blk.d[s])));
+    const __half2 tl2 = __half2half2(__float2half_rn(tail));
+    const bool scale_tail = tail != 1.0f;
+    uint32_t out[4];
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const uint32_t w = p < 2 ? w0 : w1;
+        uint32_t c = (w >> ((p & 1) * 16)) & 0xFFFFu;
+        c = hi ? c >> 4 : c;                                    // codes in bits 0-3 (byte 2p) and 8-11 (byte 2p + 1)
+        const uint32_t h0 = __byte_perm(0x42403C00u, 0x4A484644u, c & 7u) & 0xFFu;           // half high bytes of 0,1,2,3,4,6,8,12
+        const uint32_t h1 = __byte_perm(0x42403C00u, 0x4A484644u, (c >> 8) & 7u) & 0xFFu;
+        const uint32_t bits = (h0 << 8) | (h1 << 24) | ((c & 8u) << 12) | ((c & 0x800u) << 20);
+        __half2 v = __hmul2(*reinterpret_cast<const __half2*>(&bits), sc2);
+        if (scale_tail) v = __hmul2(v, tl2);
+        out[p] = *reinterpret_cast<const uint32_t*>(&v);
+    }
+    *reinterpret_cast<uint4*>(o + b * 64 + part * 8) = make_uint4(out[0], out[1], out[2], out[3]);
+}
+
 template<int WK, bool Q20, bool IQNL = false>
 __global__ void __launch_bounds__(WG_THREADS) gemm_iq_f16_grouped_kernel(int ty, const uint8_t* __restrict__ W,
                                                                          size_t expert_bytes, size_t row_bytes, int K,
                                                                          const __half* __restrict__ X, int ldx,
                                                                          const int32_t* __restrict__ bounds, int ch_per_e,
-                                                                         float* __restrict__ Y, int ldy) {
+                                                                         float* __restrict__ Y, int ldy, const float* __restrict__ tails = nullptr, int tail_idx = 2, int n_out = 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700   // the sm_60 pass of a multi-arch build has no nvcuda::wmma (the host never launches these there)
     using namespace nvcuda;
     constexpr int LDW = WK + 8, LDX = WG_XK + 8;
@@ -8288,8 +8317,31 @@ __global__ void __launch_bounds__(WG_THREADS) gemm_iq_f16_grouped_kernel(int ty,
                 }
             }
         } else if constexpr (!Q20) {
+            if (ty == 40 && tails != nullptr) {
+#pragma unroll 8   // 8 rows' loads in flight (gate/up -12% in gg_bench, output identical)
+                for (int r = warp; r < WG_BN; r += WG_THREADS / 32) {
+                    const int grow = n0 + r;
+                    const int sidx = tail_idx >= 0 ? tail_idx : (n_out > 0 && grow >= n_out / 2 ? 1 : 0);
+                    dq_nvfp4_wg(we + (size_t) grow * row_bytes, k0 / 256, sw + r * LDW, lane, tails[e * 4 + sidx]);
+                }
+            } else {
             for (int r = warp; r < WG_BN; r += WG_THREADS / 32)
                 dq_dispatch<__half>(ty, we + (size_t) (n0 + r) * row_bytes, k0 / 256, sw + r * LDW, lane);
+            if (tails != nullptr) {   // NVFP4 per-expert scale (tails[e*4+{s_gate,s_up,s_down,0}]); tail_idx<0: gate [0], up [1].
+                                      // Applied in dq_dispatch's own lane layout: lane writes values (lane/8)*64+(lane%8)*8+j
+                                      // of its row, so the same lane scales exactly those, no cross-lane race.
+                for (int r = warp; r < WG_BN; r += WG_THREADS / 32) {
+                    const int grow = n0 + r;
+                    const int sidx = tail_idx >= 0 ? tail_idx : (n_out > 0 && grow >= n_out / 2 ? 1 : 0);
+                    const float sc = tails[e * 4 + sidx];
+                    if (sc == 1.0f) continue;
+                    __half* rowp = sw + r * LDW + (lane / 8) * 64 + (lane % 8) * 8;
+                    for (int j = 0; j < 8; j += 2)
+                        *reinterpret_cast<__half2*>(rowp + j) = __hmul2(*reinterpret_cast<const __half2*>(rowp + j), __float2half2_rn(sc));
+                }
+                __syncthreads();
+            }
+            }
         } else {
             const int r = tid >> 1, blk = tid & 1;   // one thread per (row, 64-value block)
             const block_q2_0* b = reinterpret_cast<const block_q2_0*>(we + (size_t) (n0 + r) * row_bytes) + k0 / 64 + blk;
@@ -8563,7 +8615,8 @@ bool w2_on() {
 }  // namespace
 
 bool gemm_iq_f16_grouped(int ty, const void* W, size_t expert_bytes, int n_out, int K, const void* X, int ldx,
-                         const int32_t* bounds, int n_experts, int max_rows, float* Y, int ldy, void* stream) {
+                         const int32_t* bounds, int n_experts, int max_rows, float* Y, int ldy, void* stream,
+                         const float* tails, int tail_idx) {
     if (n_out % WG_BN != 0 || n_experts <= 0 || max_rows <= 0 || ldy % 4 != 0) return false;
     {   // the tiles are tensor-core kernels: a pre-Volta card has no body for them (the sm_60 pass compiles them empty)
         int cur = 0, major = 0;
@@ -8588,6 +8641,8 @@ bool gemm_iq_f16_grouped(int ty, const void* W, size_t expert_bytes, int n_out, 
     }
     const bool q20 = ty == 42;
     const bool nl = ty == 20 && K % 256 != 0;   // IQ4_NL down (K=640): there is no WK=256 path for this K
+    // NVFP4 (ty 40, STRATA_PF_WMMA on Volta): dq_dispatch's dq_nvfp4 writes one 256-value superblock per call,
+    // exactly the WK=256 path.  K must be a whole number of superblocks (2048 and 512 both are).
     if (q20 || nl ? K % 128 != 0 : (K % 256 != 0 || !is_iq(ty))) return false;
     const size_t row_bytes = iq_row_bytes(ty, K);
     const int mt = (max_rows + WG_MT * WG_BM - 1) / (WG_MT * WG_BM);   // row chunks per expert
@@ -8613,13 +8668,13 @@ bool gemm_iq_f16_grouped(int ty, const void* W, size_t expert_bytes, int n_out, 
                                                                                          (const __half*) X, ldx, bounds, mt, Y, ldy);
     else
         gemm_iq_f16_grouped_kernel<256, false><<<grid, WG_THREADS, smem(256), s>>>(ty, (const uint8_t*) W, expert_bytes, row_bytes, K,
-                                                                                  (const __half*) X, ldx, bounds, mt, Y, ldy);
+                                                                                  (const __half*) X, ldx, bounds, mt, Y, ldy, tails, tail_idx, n_out);
     return cudaGetLastError() == cudaSuccess;
 }
 }  // namespace strata::kernels
 #else
 namespace strata::kernels {
-bool gemm_iq_f16_grouped(int, const void*, size_t, int, int, const void*, int, const int32_t*, int, int, float*, int, void*) {
+bool gemm_iq_f16_grouped(int, const void*, size_t, int, int, const void*, int, const int32_t*, int, int, float*, int, void*, const float*, int) {
     return false;
 }
 }  // namespace strata::kernels

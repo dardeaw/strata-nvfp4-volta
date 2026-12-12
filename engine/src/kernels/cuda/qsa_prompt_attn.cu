@@ -1519,24 +1519,28 @@ __device__ __forceinline__ void mma884(float* c, uint32_t a0, uint32_t a1, uint3
 #endif
 }
 
+// GQA groups of 8 query heads or fewer fill ONE 8-row MMA tile: the zero second tile is not computed or stored
+constexpr int RBN = G > 8 ? 2 : 1;
+constexpr int ROWS = RBN * 8;
+
 template <int KV_MODE>
 struct Smem70 {
     using KElem = typename std::conditional<KV_MODE == 0, __half, int8_t>::type;
     using VElem = typename std::conditional<KV_MODE == 1, int8_t, __half>::type;
     static constexpr int KROW = KV_MODE == 0 ? HD + 8 : HD + 16;
     static constexpr int VROW = KV_MODE == 1 ? HD + 16 : HD + 8;
-    __half qh[16][QS];
-    __half ql[16][QS];
+    __half qh[ROWS][QS];
+    __half ql[ROWS][QS];
     KElem k[CH][KROW];
     VElem v[CH][VROW];
     float ks[CH][4];
     float vs[CH][4];
-    float part[4][16][CH + 4];   // q.k per dim group (scaled by the cell's K scale)
-    float s[16][CH + 4];         // the chunk's probabilities
+    float part[4][ROWS][CH + 4];   // q.k per dim group (scaled by the cell's K scale)
+    float s[ROWS][CH + 4];         // the chunk's probabilities
     float qmax[THREADS / 32];
-    float alpha[16];
-    float lsum[16];
-    float mrow[16];
+    float alpha[ROWS];
+    float lsum[ROWS];
+    float mrow[ROWS];
     long long row[2][CH];        // double-buffered pool rows: the next chunk's lookups hide under p.v
 };
 
@@ -1572,18 +1576,18 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
     int qe = 0;
     if (qm > 0.0f) frexpf(qm, &qe);                 // qm < 2^qe
     const float qup = ldexpf(1.0f, 14 - qe), qdown = ldexpf(scale_log2, qe - 14);
-    for (int i = t; i < 16 * HD; i += THREADS) {
+    for (int i = t; i < ROWS * HD; i += THREADS) {
         const int h = i / HD, d = i % HD;
         const float x = h < G ? q[(size_t) h * HD + d] * qup : 0.0f;
         const __half hi = __float2half_rn(x);
         S.qh[h][d] = hi;
         S.ql[h][d] = __float2half_rn(x - __half2float(hi));
     }
-    if (t < 16) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; }
+    if (t < ROWS) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; }
 
-    float acc[2][2][8];
+    float acc[RBN][2][8];
 #pragma unroll
-    for (int rb = 0; rb < 2; ++rb)
+    for (int rb = 0; rb < RBN; ++rb)
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt)
 #pragma unroll
@@ -1602,12 +1606,91 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
         }
         S.row[0][t] = r;
     }
+    // K8V4 (mode 3): the next chunk's K rows, q4_0 V rows and K scales are loaded into registers right after the scores
+    // of the current one and land under the softmax and p.v (a chunk used to wait for its own global loads)
+    uint4 pk[4];
+    uint32_t pvw[4][4], pvd[4], pks = 0;
+    auto issue = [&](int buf) {
+        if constexpr (KV_MODE == 3) {
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int i = t + s * THREADS;
+                const long long r = S.row[buf][i >> 4];
+                pk[s] = make_uint4(0, 0, 0, 0);
+                pvd[s] = 0;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) pvw[s][k] = 0;
+                if (r >= 0) {
+                    pk[s] = __ldg(reinterpret_cast<const uint4*>(p.k_q + r * HD) + (i & 15));
+                    const unsigned short* bp = reinterpret_cast<const unsigned short*>(p.v_q4 + r * (HD / QK4_0 * (int) sizeof(block_q4_0)) +
+                                                                                       ((i >> 1) & 7) * (int) sizeof(block_q4_0));
+                    pvd[s] = __ldg(bp);
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) pvw[s][k] = __ldg(bp + 1 + 4 * (i & 1) + k);
+                }
+            }
+            const long long r = S.row[buf][t >> 2];
+            pks = r >= 0 ? (uint32_t) __ldg(p.k_scale + r * (HD / KV_Q8_GROUP) + (t & 3)) : 0u;
+        }
+    };
+    if constexpr (KV_MODE == 3) {
+        __syncthreads();
+        issue(0);
+    }
     for (int c0 = 0; c0 < n; c0 += CH, rbuf ^= 1) {
         const int nh = min(CH, n - c0);
         __syncthreads();   // rows ready; the previous chunk's p.v is done with k, v
+        if constexpr (KV_MODE == 3) {   // the next chunk's pool rows: the lookups hide under this chunk's scores
+            if (c0 + CH < n && t < CH) {
+                long long r = -1;
+                const int idx = c0 + CH + t;
+                if (idx < n) {
+                    const int cell = ids[idx];
+                    const long long page = (long long) p.page_table[cell / page_size];
+                    if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                }
+                S.row[rbuf ^ 1][t] = r;
+            }
+        }
         // gather the chunk's K and V rows (16-byte pieces; K8V4's V as q4_0 blocks dequantized to fp16)
         // and their scales
-        {
+        if constexpr (KV_MODE == 3) {
+            const uint32_t k1032 = 0x64086408u;
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int i = t + s * THREADS;
+                const int c = i >> 4;
+                *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(&S.k[c][0]) + (i & 15) * 16) = pk[s];
+                const int bb = (i >> 1) & 7, hh = i & 1;
+                uint4 lo = make_uint4(0, 0, 0, 0), hi = make_uint4(0, 0, 0, 0);
+                if (S.row[rbuf][c] >= 0) {
+                    const uint32_t d2 = pvd[s] | (pvd[s] << 16);
+                    uint32_t o_lo[4], o_hi[4];
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const uint32_t x = __byte_perm(pvw[s][k], 0u, 0x4140);
+                        const uint32_t l = (x & 0x000F000Fu) | 0x64006400u;
+                        const uint32_t h = ((x >> 4) & 0x000F000Fu) | 0x64006400u;
+                        const __half2 lv = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&l), *reinterpret_cast<const __half2*>(&k1032)),
+                                                   *reinterpret_cast<const __half2*>(&d2));
+                        const __half2 hv = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&h), *reinterpret_cast<const __half2*>(&k1032)),
+                                                   *reinterpret_cast<const __half2*>(&d2));
+                        o_lo[k] = *reinterpret_cast<const uint32_t*>(&lv);
+                        o_hi[k] = *reinterpret_cast<const uint32_t*>(&hv);
+                    }
+                    lo = make_uint4(o_lo[0], o_lo[1], o_lo[2], o_lo[3]);
+                    hi = make_uint4(o_hi[0], o_hi[1], o_hi[2], o_hi[3]);
+                }
+                *reinterpret_cast<uint4*>(&S.v[c][bb * QK4_0 + 8 * hh]) = lo;
+                *reinterpret_cast<uint4*>(&S.v[c][bb * QK4_0 + 16 + 8 * hh]) = hi;
+            }
+            {
+                const int c = t >> 2, g = t & 3;
+                const bool ok = S.row[rbuf][c] >= 0;
+                S.ks[c][g] = ok ? __half2float(__ushort_as_half((unsigned short) pks)) : 0.0f;
+                S.vs[c][g] = ok ? 1.0f : 0.0f;
+            }
+        } else {
             constexpr int KPIECES = HD * (int) sizeof(typename Smem<KV_MODE>::KElem) / 16;   // per K row
             constexpr int KPT = (CH * KPIECES + THREADS - 1) / THREADS;
             static_assert((CH * KPIECES) % THREADS == 0, "the staging pieces divide evenly");
@@ -1632,23 +1715,40 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
             for (int s = 0; s < KPT; ++s)
                 *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(&S.k[kc[s]][0]) + kp[s] * 16) = kx[s];
             if constexpr (KV_MODE == 3) {   // V: dequantize the row's q4_0 blocks straight into the fp16 V row
+                // 16 values per item: the 8 bytes qs[8h..8h+7] of a block hold elements 8h..8h+7 (low nibbles) and
+                // 16+8h..23+8h (high nibbles).  A nibble x goes to fp16 as 1024 + x (OR of the exponent bits), minus 1032 =
+                // x - 8 exactly, times the block's scale d in one HMUL2: the same correctly rounded product as the
+                // FP32 path, two elements per instruction, 16-byte smem stores.
                 constexpr int BLKS = HD / QK4_0;
                 constexpr int BYTES = BLKS * (int) sizeof(block_q4_0);
-                for (int i = t; i < CH * BLKS; i += THREADS) {
-                    const int c = i / BLKS, b = i % BLKS;
+                const uint32_t k1032 = 0x64086408u;
+                for (int i = t; i < CH * BLKS * 2; i += THREADS) {
+                    const int c = i / (BLKS * 2), bb = (i >> 1) % BLKS, hh = i & 1;
                     const long long r = S.row[rbuf][c];
-#pragma unroll
-                    for (int j = 0; j < QK4_0; ++j) S.v[c][b * QK4_0 + j] = __half(0);
+                    uint4 lo = make_uint4(0, 0, 0, 0), hi = make_uint4(0, 0, 0, 0);
                     if (r >= 0) {
-                        const block_q4_0* blk = reinterpret_cast<const block_q4_0*>(p.v_q4 + r * BYTES) + b;
-                        const float d = __half2float(__ushort_as_half(blk->d));
+                        const unsigned short* bp = reinterpret_cast<const unsigned short*>(p.v_q4 + r * BYTES + bb * (int) sizeof(block_q4_0));
+                        const uint32_t dd = __ldg(bp);
+                        const uint32_t d2 = dd | (dd << 16);
+                        uint32_t o_lo[4], o_hi[4];
 #pragma unroll
-                        for (int j = 0; j < QK4_0 / 2; ++j) {
-                            S.v[c][b * QK4_0 + j] = __float2half_rn((float) ((int)(blk->qs[j] & 0x0F) - 8) * d);
-                            S.v[c][b * QK4_0 + j + QK4_0 / 2] =
-                                __float2half_rn((float) ((int)(blk->qs[j] >> 4) - 8) * d);
+                        for (int k = 0; k < 4; ++k) {
+                            const uint32_t w = __ldg(bp + 1 + 4 * hh + k);
+                            const uint32_t x = __byte_perm(w, 0u, 0x4140);
+                            const uint32_t l = (x & 0x000F000Fu) | 0x64006400u;
+                            const uint32_t h = ((x >> 4) & 0x000F000Fu) | 0x64006400u;
+                            const __half2 lv = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&l), *reinterpret_cast<const __half2*>(&k1032)),
+                                                       *reinterpret_cast<const __half2*>(&d2));
+                            const __half2 hv = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&h), *reinterpret_cast<const __half2*>(&k1032)),
+                                                       *reinterpret_cast<const __half2*>(&d2));
+                            o_lo[k] = *reinterpret_cast<const uint32_t*>(&lv);
+                            o_hi[k] = *reinterpret_cast<const uint32_t*>(&hv);
                         }
+                        lo = make_uint4(o_lo[0], o_lo[1], o_lo[2], o_lo[3]);
+                        hi = make_uint4(o_hi[0], o_hi[1], o_hi[2], o_hi[3]);
                     }
+                    *reinterpret_cast<uint4*>(&S.v[c][bb * QK4_0 + 8 * hh]) = lo;
+                    *reinterpret_cast<uint4*>(&S.v[c][bb * QK4_0 + 16 + 8 * hh]) = hi;
                 }
             } else {
                 constexpr int VPIECES = HD * (int) sizeof(typename Smem<KV_MODE>::VElem) / 16;   // per V row
@@ -1698,9 +1798,9 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
         // accumulate, and in one chain behind the hi products most of the lo half was lost (error vs FP64 at 32K
         // 5.1e-6 -> 2.3e-6, the FP32 kernel's level). The same for p.v below.
         {
-            float tg[2][8], tgl[2][8];
+            float tg[RBN][8], tgl[RBN][8];
 #pragma unroll
-            for (int rb = 0; rb < 2; ++rb)
+            for (int rb = 0; rb < RBN; ++rb)
 #pragma unroll
                 for (int i = 0; i < 8; ++i) tg[rb][i] = tgl[rb][i] = 0.0f;
             const int cell_b = qp * 8 + jj;
@@ -1718,7 +1818,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
                     b1 = raw.y;
                 }
 #pragma unroll
-                for (int rb = 0; rb < 2; ++rb) {
+                for (int rb = 0; rb < RBN; ++rb) {
                     const uint2 ah = *reinterpret_cast<const uint2*>(&S.qh[rb * 8 + jj][d0]);
                     const uint2 al = *reinterpret_cast<const uint2*>(&S.ql[rb * 8 + jj][d0]);
                     mma884(tg[rb], ah.x, ah.y, b0, b1);
@@ -1726,7 +1826,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
                 }
             }
 #pragma unroll
-            for (int rb = 0; rb < 2; ++rb)
+            for (int rb = 0; rb < RBN; ++rb)
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     const int row = rb * 8 + crow + 2 * ((i >> 1) & 1);
@@ -1735,10 +1835,15 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
                 }
         }
         __syncthreads();
+        if constexpr (KV_MODE == 3) {
+            if (c0 + CH < n) issue(rbuf ^ 1);
+        }
         // online softmax: row t/8, 4 cells per thread, 8 threads per row (lanes 8r..8r+7 of a warp)
         {
             constexpr int PER = CH / 8;
-            const int r = t >> 3, sub = t & 7;
+            const int r0 = t >> 3, sub = t & 7;
+            const int r = r0 < ROWS ? r0 : 0;
+            const bool live = r0 < ROWS;   // the other lanes only keep the shuffles whole
             float x[PER], mx = -INFINITY;
 #pragma unroll
             for (int j = 0; j < PER; ++j) {
@@ -1755,13 +1860,13 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
 #pragma unroll
             for (int j = 0; j < PER; ++j) {
                 const float e = x[j] == -INFINITY ? 0.0f : exp2f(x[j] - m_new);
-                S.s[r][sub * PER + j] = e;
+                if (live) S.s[r][sub * PER + j] = e;
                 sum += e;
             }
 #pragma unroll
             for (int o = 1; o < 8; o <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
             __syncwarp();
-            if (sub == 0) {
+            if (sub == 0 && live) {
                 const float a = m_old == -INFINITY ? 0.0f : exp2f(m_old - m_new);
                 S.alpha[r] = a;
                 S.lsum[r] = fmaf(S.lsum[r], a, sum);
@@ -1779,9 +1884,9 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, o));
             const float vup = vmax > 0.0f ? 16384.0f / vmax : 0.0f, vdown = vmax * (1.0f / 16384.0f);
-            float tmp[2][2][8], tmpl[2][2][8];   // the hi and lo halves of p in separate chains (see the scores)
+            float tmp[RBN][2][8], tmpl[RBN][2][8];   // the hi and lo halves of p in separate chains (see the scores)
 #pragma unroll
-            for (int rb = 0; rb < 2; ++rb)
+            for (int rb = 0; rb < RBN; ++rb)
 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt)
 #pragma unroll
@@ -1792,9 +1897,9 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
                 float w[4];
 #pragma unroll
                 for (int e = 0; e < 4; ++e) w[e] = S.vs[c0 + e][warp] * vup;
-                uint2 ah[2], al[2];
+                uint2 ah[RBN], al[RBN];
 #pragma unroll
-                for (int rb = 0; rb < 2; ++rb) {
+                for (int rb = 0; rb < RBN; ++rb) {
                     const float4 pv = *reinterpret_cast<const float4*>(&S.s[rb * 8 + jj][c0]);
                     const float p0 = pv.x * w[0], p1 = pv.y * w[1], p2 = pv.z * w[2], p3 = pv.w * w[3];
                     ah[rb].x = pack_h2(p0, p1);
@@ -1820,14 +1925,14 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
                         b1 = *reinterpret_cast<const uint32_t*>(&h1);
                     }
 #pragma unroll
-                    for (int rb = 0; rb < 2; ++rb) {
+                    for (int rb = 0; rb < RBN; ++rb) {
                         mma884(tmp[rb][nt], ah[rb].x, ah[rb].y, b0, b1);
                         mma884(tmpl[rb][nt], al[rb].x, al[rb].y, b0, b1);
                     }
                 }
             }
 #pragma unroll
-            for (int rb = 0; rb < 2; ++rb) {
+            for (int rb = 0; rb < RBN; ++rb) {
                 float a_[2];
                 a_[0] = S.alpha[rb * 8 + crow];
                 a_[1] = S.alpha[rb * 8 + crow + 2];
@@ -1839,7 +1944,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
             }
         }
         // the next chunk's pool rows, into the other buffer: the two global lookups per cell hide under p.v
-        if (c0 + CH < n && t < CH) {
+        if (KV_MODE != 3 && c0 + CH < n && t < CH) {
             long long r = -1;
             const int idx = c0 + CH + t;
             if (idx < n) {
@@ -1852,7 +1957,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
     }
     __syncthreads();
 #pragma unroll
-    for (int rb = 0; rb < 2; ++rb)
+    for (int rb = 0; rb < RBN; ++rb)
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
             const int row = rb * 8 + crow + 2 * h;
