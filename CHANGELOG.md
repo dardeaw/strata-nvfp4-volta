@@ -20,8 +20,9 @@ Source: `main` at this commit. Measured on dual Tesla V100-SXM2-16GB (sm_70) wit
   Do not drop `--batch-groups 1`: the grouped pipeline runs no slot drafts and starves decode during a long prompt.
 - **tools**: `tools/warm_after_start.sh` (systemd `ExecStartPost`): two tiny chat requests after start; the first
   2K prompt then reads at ~2150 tok/s instead of ~1530.
-- **known**: the first short prompt after a very long one reads ~40% slower once; `--rope-scaling yarn --rope-scale 2`
-  is still in the config although the context is now 262144.
+- **config**: `--rope-scaling yarn --rope-scale 2` removed: it only extends the trained 262144 context to 524288, and the
+  context is now 262144. Production answers and speed unchanged on the bench set.
+- **known**: the first short prompt after a very long one reads ~40% slower once.
 
 ## v0.7.9 — Elastic K/V (--kv-grow) on layer splits and --batch (per-device VMM) — 2026-12-12
 
