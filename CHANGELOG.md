@@ -1,5 +1,42 @@
 # Changelog
 
+## v0.7.9 — Elastic K/V (--kv-grow) on layer splits and --batch (per-device VMM) — 2026-12-12
+
+Source: `main` at this commit. Verified on dual Tesla V100-SXM2-16GB (sm_70):
+an isolated serve with `--kv-grow` (no `--kv-resident`) loads on both cards,
+a 26k-token prompt grows the K/V from 16384 to 32768 cells by taking expert
+cache chunks, concurrent hogs + a short request all complete, and the
+reference deployment now runs `--kv-grow` in production (health
+`max_context: 524288, loaded: true`). This is the Basalt-style dynamic K/V:
+the expert cache keeps its slots for short contexts and gives whole chunks
+to the K/V as the context grows (hot experts shuffle into colder slots;
+given-up experts are recomputed from RAM), then takes them back and refills
+from the profile on short requests.
+
+### Changes since v0.7.8
+- **fix(vmm)**: virtual memory is per-device. The entry points resolve once,
+  but device support, granularity, chunk creation and access rights are now
+  queried for the device each range belongs to (`VmmRange::device()`,
+  `vmm_chunk_new_for(dev)`). Before, the first device seen was captured for
+  every range: on a layer split the second stage's pools got device-0 chunks
+  and access, driver calls reported success, and the first `cudaMemset`
+  failed with `invalid argument` — the exact `--kv-grow` start failure on
+  CUDA1. HIP gets the same per-device treatment.
+- **feat(engine)**: `--kv-grow` is allowed with a layer split and `--batch`
+  (was single-GPU, `--batch 0` only). The elastic K/V is split into lending
+  parts, one per cache/device (CUDA0's main cache + each stage's cache):
+  `kvg_ensure`/`kvg_trim` run per part under that part's device, move and
+  refill only that cache's layers, and grow only the pools whose VMM range
+  is on that device (`qsa_kv_elastic_pools_of`). Pool chunk arithmetic uses
+  each pool's own device granularity. Batch slot sessions carve their pools
+  the same way, so slot K/V grows with the same rules. Still excluded:
+  `--kv-resident` streaming, `--vram-elastic`, `--peer-device`, a cache
+  without its own VMM range, no profile, or experts not all in RAM.
+- **config**: the reference deployment replaces `--kv-resident 20480` with
+  `--kv-grow` (`STRATA_KV_GROW_INIT=16384`); freed K/V VRAM goes to expert
+  slots instead of a pinned host copy.
+
+
 ## v0.7.8 — 512K config enables yarn rope scaling — 2026-12-12
 
 Source: `main` at this commit. Corrects v0.7.7: the 524288-context config

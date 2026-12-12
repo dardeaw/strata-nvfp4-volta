@@ -24,6 +24,7 @@
 #include "strata/kernels/native_gdn_preprocess.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/core/q4_opt.hpp"
+#include "strata/core/on_device.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/mrope.hpp"
@@ -642,8 +643,17 @@ struct ElasticPool {
 };
 std::vector<std::unique_ptr<ElasticPool>> g_pools;
 
+/// The granularity of the device this pool's range belongs to.  All V100/CUDA devices here report 2 MiB, but the
+/// range was reserved on its own device, so its chunk arithmetic must not inherit another device's current one.
+uint64_t pool_granularity(const ElasticPool& p) {
+    const int dev = p.range.device();
+    if (dev < 0) return strata::core::vmm_granularity();
+    const strata::core::OnDevice on(dev);
+    return strata::core::vmm_granularity();
+}
+
 int64_t pool_chunks(const ElasticPool& p, size_t a, int64_t slots) {
-    const uint64_t G = strata::core::vmm_granularity();
+    const uint64_t G = pool_granularity(p);
     return (int64_t) (((uint64_t) slots * p.per_slot[a] + G - 1) / G);
 }
 int64_t pool_slots(const ElasticPool& p, int64_t cells) {
@@ -651,7 +661,7 @@ int64_t pool_slots(const ElasticPool& p, int64_t cells) {
 }
 /// Whole page slots every array of the pool has mapped.
 int64_t pool_slots_mapped(const ElasticPool& p) {
-    const uint64_t G = strata::core::vmm_granularity();
+    const uint64_t G = pool_granularity(p);
     int64_t slots = p.n_slots;
     for (size_t a = 0; a < p.off.size(); ++a) {
         const int64_t c0 = (int64_t) (p.off[a] / G);
@@ -663,7 +673,7 @@ int64_t pool_slots_mapped(const ElasticPool& p) {
     return slots;
 }
 bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::VmmChunk()>& take) {
-    const uint64_t G = strata::core::vmm_granularity();
+    const uint64_t G = pool_granularity(p);
     const int64_t slots = pool_slots(p, cells);
     for (size_t a = 0; a < p.off.size(); ++a) {
         const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_chunks(p, a, slots);
@@ -699,9 +709,9 @@ int64_t qsa_kv_elastic_cells() {
     return cells;
 }
 int64_t qsa_kv_elastic_need(int64_t cells) {
-    const uint64_t G = strata::core::vmm_granularity();
     int64_t n = 0;
     for (const auto& p : g_pools) {
+        const uint64_t G = pool_granularity(*p);
         const int64_t slots = pool_slots(*p, cells);
         for (size_t a = 0; a < p->off.size(); ++a) {
             const int64_t c0 = (int64_t) (p->off[a] / G), c1 = c0 + pool_chunks(*p, a, slots);
@@ -716,9 +726,9 @@ bool qsa_kv_elastic_grow(int64_t cells, const std::function<strata::core::VmmChu
     return cudaDeviceSynchronize() == cudaSuccess;
 }
 int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(strata::core::VmmChunk)>& give) {
-    const uint64_t G = strata::core::vmm_granularity();
     int64_t n = 0;
     for (auto& p : g_pools) {
+        const uint64_t G = pool_granularity(*p);
         const int64_t slots = pool_slots(*p, cells);
         for (size_t a = 0; a < p->off.size(); ++a) {
             const int64_t c0 = (int64_t) (p->off[a] / G), c1 = c0 + pool_chunks(*p, a, slots);
@@ -736,10 +746,10 @@ int64_t qsa_kv_elastic_cells_of(const std::vector<int32_t>& pools) {
     return cells;
 }
 int64_t qsa_kv_elastic_need_of(const std::vector<int32_t>& pools, int64_t cells) {
-    const uint64_t G = strata::core::vmm_granularity();
     int64_t n = 0;
     for (const int32_t i : pools) {
         const ElasticPool& p = *g_pools[(size_t) i];
+        const uint64_t G = pool_granularity(p);
         const int64_t slots = pool_slots(p, cells);
         for (size_t a = 0; a < p.off.size(); ++a) {
             const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_chunks(p, a, slots);
@@ -754,8 +764,8 @@ bool qsa_kv_elastic_grow_of(const std::vector<int32_t>& pools, int64_t cells, co
     return cudaDeviceSynchronize() == cudaSuccess;
 }
 int64_t qsa_kv_elastic_shrink_pool(int32_t pool, int64_t cells, const std::function<void(strata::core::VmmChunk)>& give) {
-    const uint64_t G = strata::core::vmm_granularity();
     ElasticPool& p = *g_pools[(size_t) pool];
+    const uint64_t G = pool_granularity(p);
     const int64_t slots = pool_slots(p, cells);
     int64_t n = 0;
     for (size_t a = 0; a < p.off.size(); ++a) {
@@ -766,14 +776,20 @@ int64_t qsa_kv_elastic_shrink_pool(int32_t pool, int64_t cells, const std::funct
     }
     return n;
 }
+std::vector<int32_t> qsa_kv_elastic_pools_of(int dev) {
+    std::vector<int32_t> out;
+    for (size_t i = 0; i < g_pools.size(); ++i)
+        if (dev < 0 || g_pools[i]->range.device() == dev) out.push_back((int32_t) i);
+    return out;
+}
 uint64_t qsa_kv_elastic_mapped_bytes() {
     uint64_t n = 0;
-    for (const auto& p : g_pools) n += (uint64_t) p->range.mapped_count() * strata::core::vmm_granularity();
+    for (const auto& p : g_pools) n += (uint64_t) p->range.mapped_count() * pool_granularity(*p);
     return n;
 }
 uint64_t qsa_kv_elastic_full_bytes() {
     uint64_t n = 0;
-    for (const auto& p : g_pools) n += (uint64_t) p->range.chunks() * strata::core::vmm_granularity();
+    for (const auto& p : g_pools) n += (uint64_t) p->range.chunks() * pool_granularity(*p);
     return n;
 }
 namespace {

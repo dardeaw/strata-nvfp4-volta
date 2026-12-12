@@ -13,9 +13,14 @@ namespace strata::core {
 /// A physical chunk: the driver's allocation handle (CUmemGenericAllocationHandle); 0 = none.
 using VmmChunk = unsigned long long;
 
+/// A new physical chunk on `dev` (the current device when dev < 0; 0: out of memory).
+VmmChunk vmm_chunk_new_for(int dev);
+
 /// The current device supports it and the entry points resolved.
 bool vmm_available();
-/// The chunk size (0 when not available).
+/// The current device's ordinal, or -1 when the runtime cannot report it.
+int vmm_current_device();
+/// The chunk size on the current device (0 when not available).
 uint64_t vmm_granularity();
 /// A new physical chunk on the current device (0: out of memory), and its release.
 VmmChunk vmm_chunk_new();
@@ -33,11 +38,16 @@ public:
     /// Unmaps and frees every chunk, then the addresses.
     void release();
     uint8_t* base() const { return (uint8_t*) (uintptr_t) base_; }
+    /// The device this range was reserved on (-1 before reserve).  Physical chunks and access rights belong
+    /// to this device even when the caller subsequently switches to another one.
+    int device() const { return device_; }
     int64_t chunks() const { return (int64_t) h_.size(); }
     bool mapped(int64_t i) const { return i >= 0 && i < chunks() && h_[(std::size_t) i] != 0; }
     int64_t mapped_count() const;
     uint64_t mapped_bytes() const { return (uint64_t) mapped_count() * vmm_granularity(); }
-    /// Maps chunks [lo, hi) that are not mapped yet, each to `take()` or, when that returns 0, to a new chunk.
+    /// Maps chunks [lo, hi) that are not mapped yet, each to `take()` or, when that returns 0, to a new chunk
+    /// on this range's device. The caller must have that device current: `take()` chunks are expected to come
+    /// from this range (or from another range on the same device, as the elastic K/V does with the expert cache).
     /// Readable and writable when it returns; false: out of memory (what was mapped stays mapped).
     template <class Take> bool map_range(int64_t lo, int64_t hi, Take take);
     /// Unmaps chunk i and hands back its physical chunk (0 when it was not mapped).
@@ -50,6 +60,7 @@ private:
     /// chunk counts as mapped without access.
     bool commit_run(int64_t lo, int64_t hi);
     unsigned long long base_ = 0;
+    int device_ = -1;           // device recorded by reserve(); -1 when no range is reserved
     std::vector<VmmChunk> h_;   // per chunk: its physical chunk, 0 = unmapped
 };
 
@@ -64,7 +75,7 @@ template <class Take> bool VmmRange::map_range(int64_t lo, int64_t hi, Take take
             continue;
         }
         VmmChunk h = take();
-        if (h == 0) h = vmm_chunk_new();
+        if (h == 0) h = vmm_chunk_new_for(device_);
         if (h == 0 || !map_one(i, h)) {
             if (h != 0) vmm_chunk_free(h);
             if (run >= 0) commit_run(run, i);

@@ -31,8 +31,6 @@
     "2",
     "--kv",
     "k8v4",
-    "--kv-resident",
-    "20480",
     "--layer-split",
     "24",
     "--expert-profile",
@@ -60,7 +58,8 @@
     "--vision",
     "--trim-stage-weights",
     "--batch",
-    "4"
+    "4",
+    "--kv-grow"
   ],
   "env": {
     "STRATA_PF_FUSED": "1",
@@ -69,7 +68,8 @@
     "STRATA_BATCH_MTP": "0",
     "STRATA_MIXED_PIECE": "2048",
     "STRATA_MIXED_DECODE_MIN_MS": "25",
-    "STRATA_ROUTE_TAIL_SKIP": "7"
+    "STRATA_ROUTE_TAIL_SKIP": "7",
+    "STRATA_KV_GROW_INIT": "16384"
   },
   "parallel": 2
 }

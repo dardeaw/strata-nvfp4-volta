@@ -311,6 +311,9 @@ int64_t qsa_kv_elastic_cells_of(const std::vector<int32_t>& pools);
 int64_t qsa_kv_elastic_need_of(const std::vector<int32_t>& pools, int64_t cells);
 bool qsa_kv_elastic_grow_of(const std::vector<int32_t>& pools, int64_t cells, const std::function<VmmChunk()>& take);
 int64_t qsa_kv_elastic_shrink_pool(int32_t pool, int64_t cells, const std::function<void(VmmChunk)>& give);
+/// The elastic pools whose VMM range belongs to `dev` (-1: every pool).  A layer split's stages and the batch
+/// slots each own ranges on their own device; grow/shrink for one device must only take chunks mapped on it.
+std::vector<int32_t> qsa_kv_elastic_pools_of(int dev);
 /// Physical bytes the elastic pools hold, and what all of them would at the full context.
 uint64_t qsa_kv_elastic_mapped_bytes();
 uint64_t qsa_kv_elastic_full_bytes();
