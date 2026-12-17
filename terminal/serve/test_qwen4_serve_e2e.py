@@ -213,8 +213,8 @@ class Serve(unittest.TestCase):
         keys, _ = h.gens()[-1]
         words = {k.split("=")[0]: k.split("=")[1] for k in keys}
         self.assertEqual(words.get("temperature"), "0.7")
-        self.assertEqual(words.get("top_p"), "0.8")
-        self.assertEqual(words.get("top_k"), "20")
+        self.assertEqual(words.get("top_p"), "0.95")
+        self.assertEqual(words.get("top_k"), "40")
         self.assertEqual(words.get("penalty_present"), "1.5")           # the presence penalty passes
         self.assertEqual(words.get("penalty_last_n"), "64")
         ask(h, "hello", min_p=0.05, top_k=500, seed=7, reasoning_effort="high")

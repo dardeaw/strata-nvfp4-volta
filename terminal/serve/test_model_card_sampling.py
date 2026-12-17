@@ -69,9 +69,9 @@ class ModelCardSampling(unittest.TestCase):
         return StrataEngine.sampling_keys(self.engine.sampling)
 
     def test_tables(self):
-        self.assertEqual(model_card_sampling("qwen4exp", True), {"temperature": 1.0, "top_p": 0.95, "top_k": 20})
+        self.assertEqual(model_card_sampling("qwen4exp", True), {"temperature": 1.0, "top_p": 0.95, "top_k": 40, "min_p": 0.05, "presence_penalty": 1.5})
         self.assertEqual(model_card_sampling("qwen4exp", False),
-                         {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5})
+                         {"temperature": 0.7, "top_p": 0.95, "top_k": 40, "min_p": 0.05, "presence_penalty": 1.5})
         self.assertEqual(model_card_sampling("qwen35moe", True)["presence_penalty"], 1.5)
         self.assertEqual(model_card_sampling("hy4flash", True), {"temperature": 0.9, "top_p": 1.0})
         self.assertEqual(model_card_sampling("hy4flash", False), {"temperature": 0.9, "top_p": 1.0})
@@ -82,19 +82,19 @@ class ModelCardSampling(unittest.TestCase):
         k = self.keys()
         self.assertIn("temperature=1.0", k)
         self.assertIn("top_p=0.95", k)
-        self.assertIn("top_k=20", k)
-        self.assertNotIn("penalty_present", k)
+        self.assertIn("top_k=40", k)
+        self.assertIn("penalty_present=1.5", k)
 
     def test_non_thinking_default(self):
         k = self.keys(reasoning_effort="none")
         self.assertIn("temperature=0.7", k)
-        self.assertIn("top_p=0.8", k)
+        self.assertIn("top_p=0.95", k)
         self.assertIn("penalty_present=1.5", k)
 
     def test_request_wins_and_zero_is_greedy(self):
         k = self.keys(temperature=0)
         self.assertNotIn("temperature", k)
-        self.assertIn("top_k=20", k)
+        self.assertIn("top_k=40", k)
         k = self.keys(temperature=0.3, top_p=0.5)
         self.assertIn("temperature=0.3", k)
         self.assertIn("top_p=0.5", k)
@@ -171,9 +171,8 @@ class ModelCardSampling(unittest.TestCase):
         self.svc.model_arch = "qwen4exp"
         self.svc.has_mtp = True
         k = self.keys(reasoning_effort="medium")
-        for want in ("temperature=1.0", "top_p=0.95", "top_k=20"):
+        for want in ("temperature=1.0", "top_p=0.95", "top_k=40", "min_p=0.05", "penalty_present=1.5"):
             self.assertIn(want, k)
-        self.assertNotIn("penalty_present", k)
         self.assertIn("penalty_present=1.5", self.keys(reasoning_effort="none"))     # the instruct card, as before
         self.svc.has_mtp = False
         self.assertIn("temperature=1.0", self.keys(reasoning_effort="medium"))
