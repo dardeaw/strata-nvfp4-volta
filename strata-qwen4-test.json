@@ -56,6 +56,14 @@
   "/home/itadmin/Strata-data/mtp-rt-qwen4",
   "--vision"
  ],
- "tokenizer": "/home/itadmin/Strata-data/packs/nvfp4_gptq/tokenizer",
- "reasoning_effort": "none"
+ "tokenizer": "/home/itadmin/Strata-data/packs/qwen4_q4_k_xl/tokenizer",
+ "reasoning_effort": "none",
+ "vision": {
+  "exe": "/home/itadmin/strata/engine-0.1.75-cuda12-test/strata-vision",
+  "mmproj": "/home/itadmin/models/qwen4/mmproj-BF16.gguf",
+  "model": "/home/itadmin/models/qwen4/Qwen4-35B-A3B-trunk40.gguf",
+  "gpu": true,
+  "threads": 8,
+  "max_tokens": 300
+ }
 }
